@@ -7,6 +7,8 @@ const group = { id: 'previewgroup001', name: 'Featured', index: 0 }
 const starter = { id: 'previewsite0001', name: 'Snapshot Starter', group: group.id, host: 'starter-preview.test', preview: 'index.html', head: '', foot: '', description: '', index: 0 }
 const noPreview = { ...starter, id: 'previewsite0002', name: 'Missing Preview', preview: '', index: 1 }
 const failedPreview = { ...starter, id: 'previewsite0003', name: 'Failed Preview', index: 2 }
+const unassigned = { ...starter, id: 'previewsite0004', name: 'Unassigned Preview', host: 'previewsite0004', index: 3 }
+const uploadSVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>'
 const snapshot = `<!DOCTYPE html><html><head>
 <base href="https://wrong-base.test/">
 <meta http-equiv="refresh" content="0;url=https://unexpected-navigation.test/">
@@ -31,19 +33,28 @@ async function mockMarketplace(page: Page) {
 			if (request.headers().authorization || request.headers().cookie) credentialLeaks.push(request.url())
 			return route.fulfill({
 				status: url.pathname.includes(failedPreview.id) ? 404 : 200,
-				contentType: 'text/html', body: snapshot,
+				contentType: 'text/html', body: url.pathname.includes(unassigned.id)
+					? '<h1>Stored starter preview</h1><img src="/_uploads/fallback.svg" srcset="/_uploads/artwork.svg?v=1 1x" alt="Starter artwork"><div style="background-image: url(/_uploads/background.svg)"></div>'
+					: snapshot,
 				headers: { 'Access-Control-Allow-Origin': '*', 'Content-Security-Policy': "frame-ancestors 'self'" }
 			})
 		}
 		const collection = url.pathname.split('/')[3]
-		const items = collection === 'site_groups' ? [group] : collection === 'sites' ? [starter, noPreview, failedPreview] : []
+		const items = collection === 'site_groups' ? [group] : collection === 'sites' ? [starter, noPreview, failedPreview, unassigned] : []
 		await route.fulfill({ json: { page: 1, perPage: 500, totalItems: items.length, totalPages: 1, items } })
+	})
+	const uploadRequests: { path: string; site: string | null; referrer: string | undefined }[] = []
+	await page.route(`${marketplace}/_uploads/**`, route => {
+		const request = route.request()
+		const url = new URL(request.url())
+		uploadRequests.push({ path: url.pathname + (url.searchParams.has('v') ? '?v=' + url.searchParams.get('v') : ''), site: url.searchParams.get('_site'), referrer: request.headers().referer })
+		return route.fulfill({ status: url.searchParams.get('_site') === unassigned.id ? 200 : 404, contentType: 'image/svg+xml', body: uploadSVG })
 	})
 	await page.route(`${liveSite}/**`, route => {
 		if (route.request().isNavigationRequest()) liveNavigations.push(route.request().url())
-		return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>', headers: { 'Content-Security-Policy': "frame-ancestors 'self'" } })
+		return route.fulfill({ contentType: 'image/svg+xml', body: uploadSVG, headers: { 'Content-Security-Policy': "frame-ancestors 'self'" } })
 	})
-	return { liveNavigations, credentialLeaks, activeRequests }
+	return { liveNavigations, credentialLeaks, activeRequests, uploadRequests }
 }
 
 async function assertSafePreview(iframe: Locator) {
@@ -74,6 +85,19 @@ test('Marketplace cards render isolated snapshots and keep live links and failur
 	expect(probes.liveNavigations).toEqual([])
 	expect(probes.credentialLeaks).toEqual([])
 	expect(probes.activeRequests).toEqual([])
+})
+
+test('Unassigned starters load their uploads without sending a referrer', async ({ page }) => {
+	const { uploadRequests } = await mockMarketplace(page)
+	await loginAsDeveloperAtDashboard(page)
+	await page.getByRole('button', { name: 'Marketplace', exact: true }).click()
+	const card = page.getByRole('link', { name: 'Preview Unassigned Preview (opens in a new tab)' })
+	await expect(card).toHaveAttribute('href', `${marketplace}/?_site=${unassigned.id}`)
+	const iframe = card.locator('iframe')
+	await expect(iframe).toHaveAttribute('sandbox', '')
+	await expect.poll(() => iframe.contentFrame().getByAltText('Starter artwork').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24)
+	await expect.poll(() => uploadRequests.filter(request => request.site === unassigned.id).map(request => request.path)).toEqual(expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/background.svg']))
+	expect(uploadRequests.every(request => request.site === unassigned.id && !request.referrer)).toBe(true)
 })
 
 test('Create Site uses snapshots for both starter cards and the selected preview', async ({ page }) => {
