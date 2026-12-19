@@ -25,12 +25,13 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 		"blocks/basic/content.yaml":      "{}\n",
 		"blocks/second/config.yaml":      "name: Second\n",
 		"blocks/second/component.svelte": "<p>Second block</p>\n",
-		"blocks/second/fields.yaml":      "- name: pages\n  type: page-list\n  config:\n    page_type: second\n",
+		"blocks/second/fields.yaml":      "- name: pages\n  type: page-list\n  config:\n    page_type: second\n- name: headline\n  type: page-field\n  config:\n    field: second--headline\n",
 		"blocks/second/content.yaml":     "{}\n",
 		"page-types/default/config.yaml": "name: Default\nallowed_blocks: [basic]\n",
 		"page-types/default/layout.yaml": "header: [{block: basic}]\n",
 		"page-types/second/config.yaml":  "name: Second\nallowed_blocks: [second]\n",
 		"page-types/second/layout.yaml":  "header: [{block: second}]\n",
+		"page-types/second/fields.yaml":  "- name: headline\n  type: text\n",
 		"pages/index.yaml":               "name: Home\npage_type: default\nsections: [{block: basic}]\n",
 		"pages/second.yaml":              "name: Second\npage_type: second\nsections: [{block: second}]\n",
 	}
@@ -63,7 +64,20 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 	}
 	firstBlock, secondBlock := mergeNames("site_symbols", "Basic")
 	firstPageType, secondPageType := mergeNames("page_types", "Default")
-	secondBlockFolder := "basic-" + secondBlock
+	reservedFolder := "basic-" + secondBlock
+	collection, err := app.FindCollectionByNameOrId("site_symbols")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved := core.NewRecord(collection)
+	reserved.Set("site", site.Id)
+	reserved.Set("name", "Reserved")
+	reserved.Set("folder", reservedFolder)
+	reserved.Set("html", "<p>Reserved</p>")
+	if err := app.Save(reserved); err != nil {
+		t.Fatal(err)
+	}
+	secondBlockFolder := reservedFolder + "-2"
 	secondTypeFolder := "default-" + secondPageType
 
 	export := func(app *pocketbase.PocketBase, site *core.Record) []byte {
@@ -135,8 +149,9 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 	// Moving the other block must not reassign omitted block folders between
 	// preflight and writing the page.
 	moved := zipFiles(t, map[string]string{
-		"blocks/moved/config.yaml": readZipFile(t, archive, "blocks/basic/config.yaml"),
-		pagePath:                   strings.Replace(page, "name: Second", "name: Moved fixture", 1),
+		"blocks/moved/config.yaml":    readZipFile(t, archive, "blocks/basic/config.yaml"),
+		"blocks/reserved/config.yaml": readZipFile(t, archive, "blocks/"+reservedFolder+"/config.yaml"),
+		pagePath:                      strings.Replace(page, "name: Second", "name: Moved fixture", 1),
 	})
 	importZip(app, site, moved)
 	importZip(app, site, moved)
@@ -159,6 +174,18 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 	find(app, "page_type_symbols", "page_type = {:type} && symbol = {:block}", dbx.Params{"type": secondPageType, "block": secondBlock})
 	checkIDs(export(app, site))
 
+	blockFieldPath := "blocks/" + secondBlockFolder + "/fields.yaml"
+	importZip(app, site, zipFiles(t, map[string]string{blockFieldPath: readZipFile(t, archive, blockFieldPath)}))
+	pageField := find(app, "page_type_fields", "page_type = {:type} && key = 'headline'", dbx.Params{"type": secondPageType})
+	blockField := find(app, "site_symbol_fields", "symbol = {:block} && key = 'headline'", dbx.Params{"block": secondBlock})
+	var fieldConfig map[string]string
+	if err := json.Unmarshal([]byte(blockField.GetString("config")), &fieldConfig); err != nil {
+		t.Fatal(err)
+	}
+	if fieldConfig["field"] != pageField.Id {
+		t.Fatalf("block-only import lost the page field: %v", fieldConfig)
+	}
+
 	importZip(app, site, archive)
 	checkIDs(export(app, site))
 
@@ -177,6 +204,10 @@ func TestImportFoldersPreserveExactAndReservedIdentities(t *testing.T) {
 	original.Set("folder", "basic")
 	other.Set("folder", "Basic")
 	records := []*core.Record{original, other}
+	lookup := importRecordLookup(snapshotFolders(records, exportRecordFolders(records)), []importedFolder{{folder: "Basic", name: "Other", id: other.Id}})
+	if lookup["basic"] != original.Id || lookup["Basic"] != other.Id {
+		t.Fatalf("lowercase alias overrode an exact folder: %v", lookup)
+	}
 
 	index := indexImportFolderRecords(records, []string{"Basic"}, nil, "blocks/")
 	if matched := index.match("", "Basic", ""); matched != other {
@@ -228,11 +259,11 @@ func TestImportedFolderLookupRetiresSupersededAliases(t *testing.T) {
 	original.Set("name", "Original")
 	original.Set("folder", "old")
 
-	lookup, folders := importRecordLookup([]storedFolder{{importedFolder: importedFolder{folder: "old", name: "Original", id: original.Id}, assigned: "old"}}, []importedFolder{
+	lookup := importRecordLookup([]storedFolder{{importedFolder: importedFolder{folder: "old", name: "Original", id: original.Id}, assigned: "old"}}, []importedFolder{
 		{folder: "new", name: "Original", id: original.Id},
 		{folder: "b", name: "old", id: "zzz000000000000"},
 	})
-	if folders["old"] != "" || lookup["old"] != "zzz000000000000" || lookup["new"] != original.Id {
-		t.Fatalf("stale folder bindings: lookup = %v, folders = %v", lookup, folders)
+	if lookup["old"] != "zzz000000000000" || lookup["new"] != original.Id {
+		t.Fatalf("stale folder bindings: %v", lookup)
 	}
 }

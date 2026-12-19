@@ -18,7 +18,7 @@ func validateImportPageReferences(app core.App, site *core.Record, files map[str
 	if err != nil {
 		return err
 	}
-	blocks, _ := importRecordLookup(snapshotFolders(symbols, exportRecordFolders(symbols)), nil)
+	blocks := importRecordLookup(snapshotFolders(symbols, exportRecordFolders(symbols)), nil)
 	for _, folder := range findDirectories(files, "blocks/") {
 		prefix := "blocks/" + folder + "/"
 		if files[prefix+"config.yaml"] == nil && files[prefix+"component.svelte"] == nil && files[prefix+"fields.yaml"] == nil {
@@ -174,7 +174,7 @@ func snapshotFolders(records []*core.Record, assigned map[string]string) []store
 
 // Resolve omitted records with their pre-import folders. Replacing a record
 // retires its old aliases; explicit folders in the import take precedence.
-func importRecordLookup(records []storedFolder, imported []importedFolder) (map[string]string, map[string]string) {
+func importRecordLookup(records []storedFolder, imported []importedFolder) map[string]string {
 	result := make(map[string]string)
 	folders := make(map[string]string)
 	replaced := make(map[string]bool, len(imported))
@@ -191,16 +191,12 @@ func importRecordLookup(records []storedFolder, imported []importedFolder) (map[
 	for _, record := range records {
 		if !replaced[record.id] {
 			addName(record.name, record.id)
-			if record.folder == "" {
-				// A retry of a partial pull/push may still use the ID suffix
-				// after another block moved and freed the unsuffixed folder.
-				stem := sanitizeFilename(record.name)
-				if stem != "" {
-					folders[fitExportFolder(stem, "-"+record.id)] = record.id
-				}
-			}
 			folders[strings.ToLower(record.assigned)] = record.id
 		}
+	}
+	for _, record := range imported {
+		addName(record.name, record.id)
+		folders[strings.ToLower(record.folder)] = record.id
 	}
 	for _, record := range records {
 		if record.folder != "" && !replaced[record.id] {
@@ -213,16 +209,45 @@ func importRecordLookup(records []storedFolder, imported []importedFolder) (map[
 		}
 	}
 	for _, record := range imported {
-		addName(record.name, record.id)
-		folders[strings.ToLower(record.folder)] = record.id
-	}
-	for _, record := range imported {
 		folders[record.folder] = record.id
 	}
 	for folder, id := range folders {
 		result[folder] = id
 	}
-	return result, folders
+	return result
+}
+
+// A move can free an unsuffixed name and change an omitted record's derived
+// key. Persist its old assignment so retries still resolve references from
+// the same archive, including assignments with numbered collision suffixes.
+func preserveOmittedFolders(app core.App, siteID, collection string, previous []storedFolder, imported []importedFolder) error {
+	if len(imported) == 0 || len(previous) == 0 {
+		return nil
+	}
+	records, err := app.FindRecordsByFilter(collection, "site = {:site}", "", 0, 0, dbx.Params{"site": siteID})
+	if err != nil {
+		return err
+	}
+	current := exportRecordFolders(records)
+	byID := make(map[string]*core.Record, len(records))
+	stored := make(map[string]string, len(records))
+	for _, record := range records {
+		byID[record.Id] = record
+		if folder := record.GetString("folder"); folder != "" {
+			stored[portableFolderKey(folder)] = record.Id
+		}
+	}
+	for _, record := range previous {
+		live := byID[record.id]
+		if live == nil || live.GetString("folder") != "" || current[record.id] == record.assigned || stored[portableFolderKey(record.assigned)] != "" {
+			continue
+		}
+		live.Set("folder", record.assigned)
+		if err := app.Save(live); err != nil {
+			return fmt.Errorf("preserve folder %q for %s: %w", record.assigned, collection, err)
+		}
+	}
+	return nil
 }
 
 // Index the records that existed before the import. New records in an archive

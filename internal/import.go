@@ -852,33 +852,58 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 		})
 	}
 
-	pageTypeNameToId, pageTypeFolderIDs := importRecordLookup(pageTypeSnapshot, importedPageTypes)
+	pageTypeNameToId := importRecordLookup(pageTypeSnapshot, importedPageTypes)
 
 	// Pre-import page_type_fields rows so blocks can resolve page-field
 	// references (compound "<page-type>--<field-key>") to record IDs while
 	// they import. The full importPageType still runs in pass 2; calling it
 	// here only handles the field rows and is idempotent.
-	pageTypeFieldKeyToId := make(map[string]map[string]string) // pt-key (folder/display/sanitized) -> field-key -> field-id
+	pageTypeFieldKeyToId := make(map[string]map[string]string)
+	blockDirs := findDirectories(files, "blocks/")
 	if !previewOnly {
+		fieldsByPageType := make(map[string]map[string]string)
 		for _, plan := range plans {
 			if plan.existing == nil {
 				continue
 			}
-			fieldKeyToId, err := importPageTypeFieldsOnly(app, plan.existing, plan.ptFields, pageTypeNameToId)
+			fields, err := importPageTypeFieldsOnly(app, plan.existing, plan.ptFields, pageTypeNameToId)
 			if err != nil {
 				return nil, fmt.Errorf("failed to pre-import page type fields for %s: %w", plan.ptData.Name, err)
 			}
-			pageTypeFieldKeyToId[plan.ptName] = fieldKeyToId
-			for _, alias := range []string{plan.ptData.Name, sanitizeFilename(plan.ptData.Name)} {
-				if pageTypeFolderIDs[alias] == "" {
-					pageTypeFieldKeyToId[alias] = fieldKeyToId
+			fieldsByPageType[plan.existing.Id] = fields
+		}
+		// A block-only import can reference stored definitions that aren't
+		// part of this archive. Read those fields without writing their rows.
+		if len(blockDirs) > 0 {
+			for _, pageType := range existingPageTypes {
+				if _, planned := fieldsByPageType[pageType.Id]; planned {
+					continue
 				}
+				fields, err := app.FindRecordsByFilter("page_type_fields", "page_type = {:pt}", "", 0, 0, dbx.Params{"pt": pageType.Id})
+				if err != nil {
+					return nil, fmt.Errorf("load fields for page type %s: %w", pageType.Id, err)
+				}
+				byID := make(map[string]*core.Record, len(fields))
+				for _, field := range fields {
+					byID[field.Id] = field
+				}
+				keys := make(map[string]string, len(fields))
+				for _, field := range fields {
+					if key := buildBlockFieldCompositeKey(field, byID); key != "" {
+						keys[key] = field.Id
+					}
+				}
+				fieldsByPageType[pageType.Id] = keys
+			}
+		}
+		for alias, id := range pageTypeNameToId {
+			if fields := fieldsByPageType[id]; fields != nil {
+				pageTypeFieldKeyToId[alias] = fields
 			}
 		}
 	}
 
 	// Process blocks
-	blockDirs := findDirectories(files, "blocks/")
 	sort.Strings(blockDirs)
 	symbolRecords := indexImportFolderRecords(existingSymbols, blockDirs, files, "blocks/")
 	symbolSnapshot := snapshotFolders(existingSymbols, symbolRecords.folders)
@@ -972,7 +997,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 		}
 	}
 
-	symbolByName, _ := importRecordLookup(symbolSnapshot, importedBlocks)
+	symbolByName := importRecordLookup(symbolSnapshot, importedBlocks)
 
 	// Pass 2: import full page-type contents now that blocks and their fields
 	// exist. This lets newly-created blocks immediately satisfy allowed_blocks
@@ -982,6 +1007,15 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 			if err := importPageType(app, site, plan.ptName, plan.ptData, plan.ptFields, plan.existing, symbolByName, plan.layoutData, plan.ptHead, plan.ptFoot, pageTypeNameToId, blockDefaultContent, &warnings); err != nil {
 				return nil, fmt.Errorf("failed to import page type %s: %w", plan.ptData.Name, err)
 			}
+		}
+	}
+
+	if !previewOnly {
+		if err := preserveOmittedFolders(app, siteId, "site_symbols", symbolSnapshot, importedBlocks); err != nil {
+			return nil, err
+		}
+		if err := preserveOmittedFolders(app, siteId, "page_types", pageTypeSnapshot, importedPageTypes); err != nil {
+			return nil, err
 		}
 	}
 
