@@ -26,7 +26,7 @@ const unassignedSnapshot = `<!doctype html><html lang="fr"><head>
 <div style="background-image: url(/_uploads/background.svg)">Inline artwork</div>
 <div id="linked">Linked artwork</div></body></html>`
 
-async function mockMarketplace(page: Page) {
+async function mockMarketplace(page: Page, { failStylesheet = false } = {}) {
 	const liveNavigations: string[] = []
 	const credentialLeaks: string[] = []
 	const activeRequests: string[] = []
@@ -57,7 +57,12 @@ async function mockMarketplace(page: Page) {
 		uploadRequests.push({ path: url.pathname + (url.searchParams.has('v') ? '?v=' + url.searchParams.get('v') : ''), site: url.searchParams.get('_site'), referrer: request.headers().referer })
 		const status = url.searchParams.get('_site') === unassigned.id ? 200 : 404
 		if (url.pathname.endsWith('.css')) {
-			return route.fulfill({ status, contentType: 'text/css', body: '#linked { background-image: url(/_uploads/linked.svg) }', headers: { 'Access-Control-Allow-Origin': '*' } })
+			return route.fulfill({
+				status: failStylesheet ? 503 : status,
+				contentType: 'text/css',
+				body: '/*' + 'url('.repeat(16000) + '*/ #linked { background-image: url(/_uploads/linked.svg); filter: url(#shadow); }',
+				headers: { 'Access-Control-Allow-Origin': '*' }
+			})
 		}
 		return route.fulfill({ status, contentType: 'image/svg+xml', body: uploadSVG })
 	})
@@ -116,7 +121,18 @@ test('Unassigned starters load their uploads without sending a referrer', async 
 	await expect.poll(() => uploadRequests.filter(request => request.site === unassigned.id).map(request => request.path)).toEqual(
 		expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/relative.svg', '/_uploads/background.svg', '/_uploads/starter.css', '/_uploads/linked.svg'])
 	)
+	expect(await frame.locator('style').evaluateAll(styles => styles.some(style => style.textContent?.includes('filter: url(#shadow)')))).toBe(true)
 	expect(uploadRequests.every(request => request.site === unassigned.id && !request.referrer)).toBe(true)
+})
+
+test('An unavailable uploaded stylesheet falls back to the live preview link', async ({ page }) => {
+	await mockMarketplace(page, { failStylesheet: true })
+	await loginAsDeveloperAtDashboard(page)
+	await page.getByRole('button', { name: 'Marketplace', exact: true }).click()
+	const card = page.getByRole('link', { name: 'Preview Unassigned Preview (opens in a new tab)' })
+	await expect(card.getByRole('status')).toHaveText('Preview unavailable')
+	await expect(card.locator('iframe')).toHaveCount(0)
+	await expect(card).toHaveAttribute('href', `${marketplace}/?_site=${unassigned.id}`)
 })
 
 test('Create Site uses snapshots for both starter cards and the selected preview', async ({ page }) => {

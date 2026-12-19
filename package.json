@@ -64,6 +64,7 @@
 		"pocketbase": "^0.27.0",
 		"postcss": "^8.5.16",
 		"postcss-nested": "^7.0.2",
+		"postcss-value-parser": "4.2.0",
 		"posthog-js": "^1.369.3",
 		"prettier": "^3.8.3",
 		"prettier-plugin-svelte": "^3.5.1",

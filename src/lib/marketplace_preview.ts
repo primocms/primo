@@ -58,15 +58,35 @@ export async function marketplace_preview_document(html: string, site_url: strin
 		return absolute ? target.href : value
 	}
 
-	const routeCSS = (css: string, from: URL, absolute = false) => css.replace(
-		/(url\(\s*)(?:"([^"]*)"|'([^']*)'|([^'"\s)]+))(\s*\))|(@import\s+)(["'])(.*?)\7/gi,
-		(original, start, double, single, bare, end, import_start, quote, import_url) => {
-			const url = double ?? single ?? bare ?? import_url
-			const routed = assetURL(url, from, absolute)
-			if (routed === url) return original
-			return start ? start + JSON.stringify(routed) + end : import_start + quote + routed + quote
+	const [{ default: postcss }, { default: valueParser }] = await Promise.all([import('postcss'), import('postcss-value-parser')])
+	const routeCSS = (css: string, from: URL, absolute = false, inline = false) => {
+		const routeValue = (value: string, importRule = false) => {
+			const parsed = valueParser(value)
+			parsed.walk(node => {
+				if (node.type === 'function' && node.value.toLowerCase() === 'url') {
+					const url = node.nodes.find(child => child.type === 'word' || child.type === 'string')
+					if (url?.value && !url.value.startsWith('#')) {
+						const routed = assetURL(url.value, from, absolute)
+						if (routed !== url.value) node.nodes = [{ ...url, type: 'string', quote: '"', value: routed }]
+					}
+					return false
+				}
+				if (importRule && node.type === 'string' && node === parsed.nodes[0]) {
+					node.value = assetURL(node.value, from, absolute)
+				}
+			})
+			return parsed.toString()
 		}
-	)
+		try {
+			const cssTree = postcss.parse(inline ? `x{${css}}` : css)
+			cssTree.walkDecls(rule => { rule.value = routeValue(rule.value) })
+			cssTree.walkAtRules('import', rule => { rule.params = routeValue(rule.params, true) })
+			const updated = cssTree.toString()
+			return inline ? updated.slice(2, -1) : updated
+		} catch {
+			return css
+		}
+	}
 
 	let head: DefaultTreeAdapterTypes.Element | undefined
 	for (const element of elements(snapshot)) {
@@ -83,7 +103,7 @@ export async function marketplace_preview_document(html: string, site_url: strin
 				attribute.value = attribute.value.replace(/(^|[\s,])((?:\/|\.\/)?_uploads\/[^\s,]+)/g,
 					(_, start, url) => start + assetURL(url, site))
 			} else if (attribute.name === 'style') {
-				attribute.value = routeCSS(attribute.value, site)
+				attribute.value = routeCSS(attribute.value, site, false, true)
 			}
 		}
 		if (element.tagName === 'link' && element.attrs.some(attr => attr.name === 'rel' && attr.value.toLowerCase() === 'stylesheet')) {
@@ -94,17 +114,15 @@ export async function marketplace_preview_document(html: string, site_url: strin
 	await Promise.all(linked_styles.map(async link => {
 		const href = link.attrs.find(attr => attr.name === 'href')?.value
 		if (!href?.startsWith(site.origin + '/_uploads/') || link.attrs.some(attr => ['integrity', 'disabled', 'title'].includes(attr.name))) return
-		try {
-			const response = await fetch(href, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal })
-			if (!response.ok || !response.headers.get('content-type')?.toLowerCase().startsWith('text/css')) return
-			const css = routeCSS(await response.text(), new URL(href), true).replace(/<(?=\/style)/gi, '\\3c ')
-			const style = tree.createElement('style', syntax.NS.HTML, link.attrs.filter(attr => attr.name === 'media'))
-			tree.insertText(style, css)
-			tree.insertBefore(link.parentNode!, style, link)
-			tree.detachNode(link)
-		} catch {
-			// Keep the original stylesheet available to the iframe on failure.
+		const response = await fetch(href, { credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal })
+		if (!response.ok || !response.headers.get('content-type')?.toLowerCase().startsWith('text/css')) {
+			throw new Error('Snapshot stylesheet unavailable')
 		}
+		const css = routeCSS(await response.text(), new URL(href), true).replace(/<(?=\/style)/gi, '\\3c ')
+		const style = tree.createElement('style', syntax.NS.HTML, link.attrs.filter(attr => attr.name === 'media'))
+		tree.insertText(style, css)
+		tree.insertBefore(link.parentNode!, style, link)
+		tree.detachNode(link)
 	}))
 
 	// The document parser always supplies a head element.
