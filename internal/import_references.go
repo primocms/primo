@@ -174,8 +174,9 @@ func snapshotFolders(records []*core.Record, assigned map[string]string) []store
 }
 
 type importReferenceLookup struct {
-	byName map[string]string
-	stored map[string]string // omitted record ID -> exact stored folder
+	byName  map[string]string
+	folders map[string]string
+	stored  map[string]string // omitted record ID -> exact stored folder
 }
 
 var exportedFolderSuffix = regexp.MustCompile(`-([a-z0-9]{15})(?:-(?:[2-9]|[1-9][0-9]+))?$`)
@@ -193,15 +194,21 @@ func exportedFolderID(folder string, stored func(string) string) string {
 }
 
 func (lookup importReferenceLookup) resolve(folder string) string {
-	if id := lookup.byName[folder]; id != "" {
+	if id := lookup.folders[folder]; id != "" {
 		return id
 	}
-	if id := lookup.byName[strings.ToLower(folder)]; id != "" {
+	if id := lookup.folders[strings.ToLower(folder)]; id != "" {
 		return id
 	}
 	// Stored folders retain their exact spelling even if a collision caused
 	// an earlier export to append the ID (and possibly a numeric suffix).
-	return exportedFolderID(folder, func(id string) string { return lookup.stored[id] })
+	if id := exportedFolderID(folder, func(id string) string { return lookup.stored[id] }); id != "" {
+		return id
+	}
+	if id := lookup.byName[folder]; id != "" {
+		return id
+	}
+	return lookup.byName[strings.ToLower(folder)]
 }
 
 // Resolve omitted records with their pre-import folders. Replacing a record
@@ -245,10 +252,7 @@ func importRecordLookup(records []storedFolder, imported []importedFolder) impor
 	for _, record := range imported {
 		folders[record.folder] = record.id
 	}
-	for folder, id := range folders {
-		result[folder] = id
-	}
-	return importReferenceLookup{byName: result, stored: stored}
+	return importReferenceLookup{byName: result, folders: folders, stored: stored}
 }
 
 // A move can free an unsuffixed name and change an omitted record's derived

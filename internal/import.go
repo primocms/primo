@@ -2772,10 +2772,22 @@ func warnUnknownPageContent(values map[string]interface{}, fields []*core.Record
 // surfaces "Unknown field").
 func resolvePageFieldRef(ref string, pageTypes importReferenceLookup, pageTypeFieldKeyToId map[string]map[string]string, sourceFile, path, fieldKey, blockName string) (string, *ImportWarning) {
 	if idx := strings.Index(ref, "--"); idx >= 0 {
-		ptKey := ref[:idx]
-		fk := ref[idx+2:]
-		fields, ok := pageTypeFieldKeyToId[pageTypes.resolve(ptKey)]
-		if !ok {
+		ptKey, fk := ref[:idx], ref[idx+2:]
+		var foundType bool
+		// Folder names and field keys can both contain "--". Try complete
+		// folder prefixes, preferring the longest one that resolves a field.
+		for boundary := strings.LastIndex(ref, "--"); boundary >= 0; boundary = strings.LastIndex(ref[:boundary+1], "--") {
+			candidate, key := ref[:boundary], ref[boundary+2:]
+			if fields, found := pageTypeFieldKeyToId[pageTypes.resolve(candidate)]; found {
+				if id := fields[key]; id != "" {
+					return id, nil
+				}
+				if !foundType {
+					ptKey, fk, foundType = candidate, key, true
+				}
+			}
+		}
+		if !foundType {
 			return "", &ImportWarning{
 				Kind:    "orphaned_page_field",
 				File:    sourceFile,
@@ -2785,18 +2797,14 @@ func resolvePageFieldRef(ref string, pageTypes importReferenceLookup, pageTypeFi
 				Message: fmt.Sprintf("page-field %q references page type %q which does not exist. Add page-types/%s/ or fix the reference.", ref, ptKey, ptKey),
 			}
 		}
-		fieldId, ok := fields[fk]
-		if !ok {
-			return "", &ImportWarning{
-				Kind:    "orphaned_page_field",
-				File:    sourceFile,
-				Path:    path,
-				Field:   fieldKey,
-				Block:   blockName,
-				Message: fmt.Sprintf("page-field %q references field %q on page type %q, but no such field exists. Add it to page-types/%s/fields.yaml or fix the reference.", ref, fk, ptKey, ptKey),
-			}
+		return "", &ImportWarning{
+			Kind:    "orphaned_page_field",
+			File:    sourceFile,
+			Path:    path,
+			Field:   fieldKey,
+			Block:   blockName,
+			Message: fmt.Sprintf("page-field %q references field %q on page type %q, but no such field exists. Add it to page-types/%s/fields.yaml or fix the reference.", ref, fk, ptKey, ptKey),
 		}
-		return fieldId, nil
 	}
 
 	// Bare key (no compound). Try to find a unique match across all page types.

@@ -212,7 +212,10 @@ func TestImportFoldersPreserveExactAndReservedIdentities(t *testing.T) {
 		t.Fatalf("lowercase alias overrode an exact folder: %v", lookup)
 	}
 
-	moved := importRecordLookup(snapshotFolders(records, exportRecordFolders(records)), []importedFolder{{folder: "moved", name: "Original", id: original.Id}})
+	moved := importRecordLookup(snapshotFolders(records, exportRecordFolders(records)), []importedFolder{
+		{folder: "moved", name: "Original", id: original.Id},
+		{folder: "other", name: "Basic-" + other.Id, id: "ccc000000000000"},
+	})
 	for _, folder := range []string{"Basic-" + other.Id, "Basic-" + other.Id + "-2"} {
 		if moved.resolve(folder) != other.Id {
 			t.Fatalf("lost formerly assigned folder %q", folder)

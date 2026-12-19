@@ -33,6 +33,20 @@ func TestResolvePageFieldRefEscapesCompoundSuggestion(t *testing.T) {
 	}
 }
 
+func TestResolvePageFieldRefWithSeparatorsInFolderAndKey(t *testing.T) {
+	aliases := importReferenceLookup{folders: map[string]string{"basic": "a", "basic--duplicate": "b"}}
+	fields := map[string]map[string]string{
+		"a": {"other--title": "field-a"},
+		"b": {"title": "field-b"},
+	}
+	for ref, want := range map[string]string{"basic--other--title": "field-a", "basic--duplicate--title": "field-b"} {
+		got, warning := resolvePageFieldRef(ref, aliases, fields, "fields.yaml", "title", ref, "hero")
+		if got != want || warning != nil {
+			t.Errorf("%s: got %s, %v; want %s", ref, got, warning, want)
+		}
+	}
+}
+
 func TestImportReimportsBlockFieldsBeforePageContent(t *testing.T) {
 	app := newImportTestApp(t)
 	defer app.ResetBootstrapState()
