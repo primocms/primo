@@ -86,8 +86,9 @@ export function createDashboardScroll({
 		cancelAnimationFrame(restorationFrame)
 		const node = scroller()
 		// Loading placeholders can be taller than the eventual cards. Don't
-		// finish restoring until the real list has replaced them.
-		if (!node || root?.querySelector('[data-slot="skeleton"], [role="status"]')) return
+		// finish restoring until the real list has replaced them. Thumbnail status
+		// lives inside fixed-size cards and may remain visible indefinitely.
+		if (!node || root?.querySelector('[data-slot="skeleton"], [role="status"]:not([data-preview-status])')) return
 		node.scrollTop = pending
 		// Each column grows independently as previews finish. Keep the target
 		// through those changes so browser scroll anchoring cannot move it.

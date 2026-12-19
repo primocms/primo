@@ -80,7 +80,7 @@
 		{:else}
 			<div class="h-full flex flex-col gap-3 justify-center items-center text-white">
 				<Globe color="white" size="5rem" />
-				{#if placeholder}<span role="status">{placeholder}</span>{/if}
+				{#if placeholder}<span role="status" data-preview-status>{placeholder}</span>{/if}
 			</div>
 		{/if}
 	</div>
