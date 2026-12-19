@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase"
@@ -941,7 +942,7 @@ func writeFileToZip(zw *zip.Writer, filename string, data []byte) error {
 }
 
 // exportRecordFolders assigns a unique portable folder to each record. Keep
-// stored folders ahead of derived names and use record IDs for stable ties.
+// stored folders ahead of derived names and older derived names ahead of new ones.
 func exportRecordFolders(records []*core.Record) map[string]string {
 	ordered := append([]*core.Record(nil), records...)
 	sort.Slice(ordered, func(i, j int) bool {
@@ -949,6 +950,9 @@ func exportRecordFolders(records []*core.Record) map[string]string {
 		aStored, bStored := a.GetString("folder") != "", b.GetString("folder") != ""
 		if aStored != bStored {
 			return aStored
+		}
+		if !aStored && a.GetString("created") != b.GetString("created") {
+			return a.GetString("created") < b.GetString("created")
 		}
 		return a.Id < b.Id
 	})
@@ -967,15 +971,29 @@ func exportRecordFolders(records []*core.Record) map[string]string {
 		if folders[record.Id] != "" {
 			continue
 		}
-		base := recordFolder(record) + "-" + record.Id
-		folder := base
-		for suffix := 2; used[portableFolderKey(folder)]; suffix++ {
-			folder = fmt.Sprintf("%s-%d", base, suffix)
+		stem, suffix := recordFolder(record), "-"+record.Id
+		folder := fitExportFolder(stem, suffix)
+		for attempt := 2; used[portableFolderKey(folder)]; attempt++ {
+			folder = fitExportFolder(stem, fmt.Sprintf("%s-%d", suffix, attempt))
 		}
 		folders[record.Id] = folder
 		used[portableFolderKey(folder)] = true
 	}
 	return folders
+}
+
+// Respect the CMS folder field's 200-character limit and the ZIP extraction
+// target's 255-byte path component limit, including any disambiguating suffix.
+func fitExportFolder(stem, suffix string) string {
+	maxRunes, maxBytes := 200-len(suffix), 255-len(suffix)
+	count := 0
+	for i, char := range stem {
+		if count == maxRunes || i+utf8.RuneLen(char) > maxBytes {
+			return stem[:i] + suffix
+		}
+		count++
+	}
+	return stem + suffix
 }
 
 // Match the CLI extractor's case-insensitive, Unicode-normalized path keys.
@@ -991,7 +1009,7 @@ func recordFolder(record *core.Record) string {
 		return folder
 	}
 	if folder := sanitizeFilename(record.GetString("name")); folder != "" {
-		return folder
+		return fitExportFolder(folder, "")
 	}
 	return record.Id
 }

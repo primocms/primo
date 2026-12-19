@@ -731,11 +731,19 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 	// available while importing blocks. The full page-type import runs after
 	// blocks, because allowed_blocks and layout.yaml can reference blocks that
 	// are new in the same ZIP.
-	pageTypeNameToId := make(map[string]string)
+	pageTypeNameToId := importRecordLookup(existingPageTypes, nil)
 	pageTypeDirs := findDirectories(files, "page-types/")
 	sort.Strings(pageTypeDirs)
-	pageTypeRecords := indexImportFolderRecords(existingPageTypes, pageTypeDirs)
+	pageTypeRecords := indexImportFolderRecords(existingPageTypes, pageTypeDirs, files, "page-types/")
 	pageTypeFolderIDs := make(map[string]string, len(pageTypeDirs))
+	for _, record := range existingPageTypes {
+		if stored := record.GetString("folder"); stored != "" {
+			pageTypeFolderIDs[stored] = record.Id
+		}
+	}
+	for _, record := range existingPageTypes {
+		pageTypeFolderIDs[pageTypeRecords.folders[record.Id]] = record.Id
+	}
 
 	// Pass 1: ensure page-type records exist and populate the name -> ID map.
 	type ptImportPlan struct {
@@ -884,7 +892,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 	// Process blocks
 	blockDirs := findDirectories(files, "blocks/")
 	sort.Strings(blockDirs)
-	symbolRecords := indexImportFolderRecords(existingSymbols, blockDirs)
+	symbolRecords := indexImportFolderRecords(existingSymbols, blockDirs, files, "blocks/")
 	folderToDisplayName := make(map[string]string)
 	blockDefaultContent := make(map[string]map[string]interface{})
 	for _, blockName := range blockDirs {
@@ -1166,7 +1174,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 	// Import homepage first to get its ID, or retain the existing homepage.
 	homepageId := pathToId[""]
 	if homepageInfo != nil && !previewOnly {
-		pageId, sectionIds, err := importPage(app, site, homepageInfo.data, homepageInfo.raw, homepageInfo.existing, folderToDisplayName, "", "", &warnings)
+		pageId, sectionIds, err := importPage(app, site, homepageInfo.data, homepageInfo.raw, homepageInfo.existing, folderToDisplayName, pageTypeNameToId, "", "", &warnings)
 		if err != nil {
 			return nil, fmt.Errorf("failed to import homepage %s: %w", homepageInfo.path, err)
 		}
@@ -1203,7 +1211,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 				}
 			}
 
-			pageId, sectionIds, err := importPage(app, site, info.data, info.raw, info.existing, folderToDisplayName, parentId, info.path, &warnings)
+			pageId, sectionIds, err := importPage(app, site, info.data, info.raw, info.existing, folderToDisplayName, pageTypeNameToId, parentId, info.path, &warnings)
 			if err != nil {
 				return nil, fmt.Errorf("failed to import page %s: %w", info.path, err)
 			}
@@ -2077,7 +2085,7 @@ func rekeyPage(app core.App, oldPage *core.Record, newId string) error {
 // importPage reconciles a page at its file-derived route, retaining existing
 // section identities and resolving blocks already stored on the site. It
 // returns the page and section IDs for source-file writeback.
-func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []byte, existing *core.Record, folderToDisplayName map[string]string, parentId string, pagePath string, warnings *[]ImportWarning) (string, []string, error) {
+func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []byte, existing *core.Record, folderToDisplayName, pageTypeNameToId map[string]string, parentId string, pagePath string, warnings *[]ImportWarning) (string, []string, error) {
 	// Derive slug from file path (last segment)
 	// e.g., "menu" -> "menu", "about/team" -> "team", "" -> ""
 	slug := pagePath
@@ -2212,27 +2220,8 @@ func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []by
 	page.Set("slug", slug)
 	page.Set("parent", parentId)
 
-	// Find page type by name or slug-style name
-	if pageData.PageType != "" {
-		// `page_type:` references the page type's folder; fall back to the
-		// display name, then a folder-style slug of the name.
-		pt, err := app.FindFirstRecordByFilter("page_types", "site = {:site} && folder = {:name}", dbx.Params{"site": site.Id, "name": pageData.PageType})
-		if err != nil {
-			pt, err = app.FindFirstRecordByFilter("page_types", "site = {:site} && name = {:name}", dbx.Params{"site": site.Id, "name": pageData.PageType})
-		}
-		if err != nil {
-			// Try matching by sanitized name (folder name style)
-			allPts, _ := app.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": site.Id})
-			for _, candidate := range allPts {
-				if sanitizeFilename(candidate.GetString("name")) == pageData.PageType {
-					pt = candidate
-					break
-				}
-			}
-		}
-		if pt != nil {
-			page.Set("page_type", pt.Id)
-		}
+	if pageTypeID := pageTypeNameToId[pageData.PageType]; pageTypeID != "" {
+		page.Set("page_type", pageTypeID)
 	}
 
 	// Store the exact incoming bytes so the next import can detect an unchanged
@@ -2400,7 +2389,7 @@ func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []by
 		if err != nil {
 			return "", nil, err
 		}
-		symbolByName := importSymbolLookup(symbols, folderToDisplayName)
+		symbolByName := importRecordLookup(symbols, folderToDisplayName)
 
 		for i, sectionData := range pageData.Sections {
 			blockName := getString(sectionData, "block")
@@ -3158,7 +3147,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 
 	// Get all symbols for this site
 	symbols, _ := app.FindRecordsByFilter("site_symbols", "site = {:site}", "", 0, 0, dbx.Params{"site": site.Id})
-	symbolByName := importSymbolLookup(symbols, folderToDisplayName)
+	symbolByName := importRecordLookup(symbols, folderToDisplayName)
 
 	// Get existing page_type_symbols
 	existingPtSymbols, _ := app.FindRecordsByFilter("page_type_symbols", "page_type = {:pt}", "", 0, 0, dbx.Params{"pt": pageType.Id})
@@ -3231,7 +3220,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 
 		// Get all symbols for this site
 		symbols, _ := app.FindRecordsByFilter("site_symbols", "site = {:site}", "", 0, 0, dbx.Params{"site": site.Id})
-		symbolByName := importSymbolLookup(symbols, folderToDisplayName)
+		symbolByName := importRecordLookup(symbols, folderToDisplayName)
 		symbolFields := make(map[string][]*core.Record)
 		for _, symbol := range symbols {
 			fields, _ := app.FindRecordsByFilter("site_symbol_fields", "symbol = {:symbol}", "+index", 0, 0, dbx.Params{"symbol": symbol.Id})
@@ -4094,7 +4083,7 @@ func warnUnchangedPageSections(app core.App, siteID string, page ExportedPage, r
 	if err != nil {
 		return err
 	}
-	lookup := importSymbolLookup(symbols, folders)
+	lookup := importRecordLookup(symbols, folders)
 	if route == "" {
 		route = "index"
 	}

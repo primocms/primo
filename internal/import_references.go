@@ -18,7 +18,7 @@ func validateImportPageReferences(app core.App, site *core.Record, files map[str
 	if err != nil {
 		return err
 	}
-	blocks := importSymbolLookup(symbols, nil)
+	blocks := importRecordLookup(symbols, nil)
 	for _, folder := range findDirectories(files, "blocks/") {
 		prefix := "blocks/" + folder + "/"
 		if files[prefix+"config.yaml"] == nil && files[prefix+"component.svelte"] == nil && files[prefix+"fields.yaml"] == nil {
@@ -150,15 +150,15 @@ func remapImportedPagePaths(paths map[string]string, destinations map[string]str
 	return result
 }
 
-// importSymbolLookup indexes stable folder keys and editable display names.
-// It resolves aliases first and folders last so a display-name collision cannot
-// steal a folder key.
-func importSymbolLookup(symbols []*core.Record, folderToDisplayName map[string]string) map[string]string {
+// importRecordLookup indexes legacy names, assigned export folders, and exact
+// stored folders in increasing priority. Partial imports use the same folder
+// assignments even before a full import persists them.
+func importRecordLookup(records []*core.Record, folderToDisplayName map[string]string) map[string]string {
 	result := make(map[string]string)
-	for _, s := range symbols {
-		name := s.GetString("name")
+	for _, record := range records {
+		name := record.GetString("name")
 		for _, key := range []string{name, strings.ToLower(name), sanitizeFilename(name)} {
-			result[key] = s.Id
+			result[key] = record.Id
 		}
 	}
 	for folder, name := range folderToDisplayName {
@@ -167,11 +167,17 @@ func importSymbolLookup(symbols []*core.Record, folderToDisplayName map[string]s
 			result[strings.ToLower(folder)] = id
 		}
 	}
-	for _, s := range symbols {
-		if folder := s.GetString("folder"); folder != "" {
-			result[folder] = s.Id
-			result[strings.ToLower(folder)] = s.Id
+	folders := exportRecordFolders(records)
+	for _, record := range records {
+		result[strings.ToLower(folders[record.Id])] = record.Id
+	}
+	for _, record := range records {
+		if folder := record.GetString("folder"); folder != "" {
+			result[folder] = record.Id
 		}
+	}
+	for _, record := range records {
+		result[folders[record.Id]] = record.Id
 	}
 	return result
 }
@@ -181,27 +187,42 @@ func importSymbolLookup(symbols []*core.Record, folderToDisplayName map[string]s
 type importFolderRecords struct {
 	byID     map[string]*core.Record
 	byFolder map[string]*core.Record
+	byStored map[string]*core.Record
 	byName   map[string]*core.Record
 	folders  map[string]string
 	incoming map[string]bool
 	claimed  map[string]bool
+	reserved map[string]bool
 }
 
-func indexImportFolderRecords(records []*core.Record, incomingFolders []string) importFolderRecords {
+func indexImportFolderRecords(records []*core.Record, incomingFolders []string, files map[string][]byte, prefix string) importFolderRecords {
 	index := importFolderRecords{
 		byID:     make(map[string]*core.Record),
 		byFolder: make(map[string]*core.Record),
+		byStored: make(map[string]*core.Record),
 		byName:   make(map[string]*core.Record),
 		folders:  exportRecordFolders(records),
 		incoming: make(map[string]bool, len(incomingFolders)),
 		claimed:  make(map[string]bool),
+		reserved: make(map[string]bool),
 	}
 	for _, folder := range incomingFolders {
 		index.incoming[portableFolderKey(folder)] = true
+		// Only reserve actual local IDs. Foreign IDs in a portable archive
+		// still allow its folders to match records on the destination.
+		var config struct {
+			ID string `yaml:"_id"`
+		}
+		if yaml.Unmarshal(files[prefix+folder+"/config.yaml"], &config) == nil && config.ID != "" {
+			index.reserved[config.ID] = true
+		}
 	}
 	for _, record := range records {
 		index.byID[record.Id] = record
 		index.byFolder[portableFolderKey(index.folders[record.Id])] = record
+		if stored := record.GetString("folder"); stored != "" && (index.byStored[stored] == nil || index.folders[record.Id] == stored) {
+			index.byStored[stored] = record
+		}
 		for _, name := range []string{record.GetString("name"), sanitizeFilename(record.GetString("name"))} {
 			previous, seen := index.byName[name]
 			if !seen {
@@ -217,12 +238,18 @@ func indexImportFolderRecords(records []*core.Record, incomingFolders []string) 
 func (index importFolderRecords) match(id, folder, displayName string) *core.Record {
 	record := index.byID[id]
 	if record == nil {
-		record = index.byFolder[portableFolderKey(folder)]
+		record = index.byStored[folder]
+		if record == nil {
+			record = index.byFolder[portableFolderKey(folder)]
+		}
+		if record != nil && index.reserved[record.Id] {
+			return nil
+		}
 	}
 	if record == nil {
 		// Legacy archives can use a record ID or a display name as a key.
 		for _, legacy := range []*core.Record{index.byID[folder], index.byName[displayName], index.byName[folder]} {
-			if legacy != nil && !index.claimed[legacy.Id] && !index.incoming[portableFolderKey(index.folders[legacy.Id])] {
+			if legacy != nil && !index.claimed[legacy.Id] && !index.reserved[legacy.Id] && !index.incoming[portableFolderKey(index.folders[legacy.Id])] {
 				record = legacy
 				break
 			}

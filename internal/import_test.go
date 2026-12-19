@@ -2323,7 +2323,7 @@ func TestImportPageTreatsDeletedExistingAsNew(t *testing.T) {
 			"content": map[string]interface{}{"heading": "Back"},
 		}},
 	}
-	pageId, sectionIds, err := importPage(app, site, pageData, nil, stale, map[string]string{}, homeId, "wordpress", nil)
+	pageId, sectionIds, err := importPage(app, site, pageData, nil, stale, nil, map[string]string{"Default": stale.GetString("page_type")}, homeId, "wordpress", nil)
 	if err != nil {
 		t.Fatalf("importPage with deleted existing: %v", err)
 	}

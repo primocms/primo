@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase"
@@ -116,6 +117,32 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 		}
 	}
 	checkIDs(archive)
+
+	// A page-only push uses the exported folders before either definition
+	// has been pushed back and assigned its new folder in the CMS.
+	pagePath := "pages/second.yaml"
+	page := readZipFile(t, archive, pagePath)
+	importZip(app, site, zipFiles(t, map[string]string{pagePath: page}))
+	imported := find(app, "pages", "site = {:site} && slug = 'second'", dbx.Params{"site": site.Id})
+	if imported.GetString("page_type") != secondPageType {
+		t.Fatal("page-only import changed the page type")
+	}
+	section := find(app, "page_sections", "page = {:page}", dbx.Params{"page": imported.Id})
+	if section.GetString("symbol") != secondBlock {
+		t.Fatal("page-only import changed the block")
+	}
+
+	// Page-type-only pushes must also resolve allowed blocks and layout slots
+	// when the corresponding block is absent from the archive.
+	base := "page-types/" + secondTypeFolder + "/"
+	partial := make(map[string]string)
+	for _, file := range []string{"config.yaml", "fields.yaml", "layout.yaml"} {
+		partial[base+file] = readZipFile(t, archive, base+file)
+	}
+	importZip(app, site, zipFiles(t, partial))
+	find(app, "page_type_symbols", "page_type = {:type} && symbol = {:block}", dbx.Params{"type": secondPageType, "block": secondBlock})
+	checkIDs(export(app, site))
+
 	importZip(app, site, archive)
 	checkIDs(export(app, site))
 
@@ -124,4 +151,53 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 	freshSite := createImportTestSite(t, freshApp)
 	importZip(freshApp, freshSite, archive)
 	export(freshApp, freshSite)
+}
+
+func TestImportFoldersPreserveExactAndReservedIdentities(t *testing.T) {
+	collection := core.NewBaseCollection("folders")
+	collection.Fields.Add(&core.TextField{Name: "folder"})
+	original, other := core.NewRecord(collection), core.NewRecord(collection)
+	original.Id, other.Id = "aaa000000000000", "zzz000000000000"
+	original.Set("folder", "basic")
+	other.Set("folder", "Basic")
+	records := []*core.Record{original, other}
+
+	index := indexImportFolderRecords(records, []string{"Basic"}, nil, "blocks/")
+	if matched := index.match("", "Basic", ""); matched != other {
+		t.Fatalf("exact stored folder matched %v, want %s", matched, other.Id)
+	}
+
+	for _, prefix := range []string{"blocks/", "page-types/"} {
+		files := map[string][]byte{prefix + "z-original/config.yaml": []byte("_id: " + original.Id)}
+		index := indexImportFolderRecords(records, []string{"basic", "z-original"}, files, prefix)
+		if matched := index.match("", "basic", "Replacement"); matched != nil {
+			t.Fatalf("%s: replacement claimed reserved record %v", prefix, matched)
+		}
+		if matched := index.match(original.Id, "z-original", "Original"); matched != original {
+			t.Fatalf("%s: renamed folder lost its ID", prefix)
+		}
+	}
+}
+
+func TestExportFolderPreservesOlderNameAndFitsSuffix(t *testing.T) {
+	collection := core.NewBaseCollection("folders")
+	for _, name := range []string{"name", "created"} {
+		collection.Fields.Add(&core.TextField{Name: name})
+	}
+	older, newer := core.NewRecord(collection), core.NewRecord(collection)
+	older.Id, newer.Id = "zzz000000000000", "aaa000000000000"
+	older.Set("created", "2026-01-01")
+	newer.Set("created", "2026-01-02")
+	name := strings.Repeat("a", 200)
+	older.Set("name", name)
+	newer.Set("name", name)
+
+	folders := exportRecordFolders([]*core.Record{newer, older})
+	if folders[older.Id] != name || folders[newer.Id] != name[:184]+"-"+newer.Id {
+		t.Fatalf("unexpected folder assignments: %v", folders)
+	}
+	unicode := fitExportFolder(strings.Repeat("ñ", 190), "-"+newer.Id)
+	if !utf8.ValidString(unicode) || len(unicode) > 255 || !strings.HasSuffix(unicode, "-"+newer.Id) {
+		t.Fatalf("invalid portable suffix: %q (%d bytes)", unicode, len(unicode))
+	}
 }
