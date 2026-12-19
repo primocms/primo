@@ -62,6 +62,7 @@ export async function marketplace_preview_document(html: string, site_url: strin
 	const routeCSS = (css: string, from: URL, absolute = false, inline = false) => {
 		const routeValue = (value: string, importRule = false) => {
 			const parsed = valueParser(value)
+			const first = parsed.nodes.find(node => node.type !== 'space' && node.type !== 'comment')
 			parsed.walk(node => {
 				if (node.type === 'function' && node.value.toLowerCase() === 'url') {
 					const url = node.nodes.find(child => child.type === 'word' || child.type === 'string')
@@ -71,7 +72,7 @@ export async function marketplace_preview_document(html: string, site_url: strin
 					}
 					return false
 				}
-				if (importRule && node.type === 'string' && node === parsed.nodes[0]) {
+				if (importRule && node.type === 'string' && node === first) {
 					node.value = assetURL(node.value, from, absolute)
 				}
 			})
@@ -80,7 +81,7 @@ export async function marketplace_preview_document(html: string, site_url: strin
 		try {
 			const cssTree = postcss.parse(inline ? `x{${css}}` : css)
 			cssTree.walkDecls(rule => { rule.value = routeValue(rule.value) })
-			cssTree.walkAtRules('import', rule => { rule.params = routeValue(rule.params, true) })
+			cssTree.walkAtRules(/^import$/i, rule => { rule.params = routeValue(rule.params, true) })
 			const updated = cssTree.toString()
 			return inline ? updated.slice(2, -1) : updated
 		} catch {

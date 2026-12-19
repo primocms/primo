@@ -24,7 +24,10 @@
 					const snapshot = await marketplace_preview_document(html, base, controller.signal)
 					if (active) preview_document = snapshot
 				})
-				.catch(() => { if (active) status = 'Preview unavailable' })
+				.catch(() => {
+					controller.abort()
+					if (active) status = 'Preview unavailable'
+				})
 				.finally(() => clearTimeout(timeout))
 		}
 		return () => {
