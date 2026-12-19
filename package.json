@@ -59,6 +59,7 @@
 		"mode-watcher": "^1.1.0",
 		"nanoid": "^5.1.11",
 		"paneforge": "^1.0.2",
+		"parse5": "8.1.1",
 		"pluralize": "^8.0.0",
 		"pocketbase": "^0.27.0",
 		"postcss": "^8.5.16",

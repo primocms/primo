@@ -18,6 +18,14 @@ const snapshot = `<!DOCTYPE html><html><head>
 <iframe src="https://unexpected-frame.test/"></iframe>
 </body></html>`
 
+const unassignedSnapshot = `<!doctype html><html lang="fr"><head>
+<style>#page { color: rgb(20, 40, 60) }</style><link rel="stylesheet" href="./_uploads/starter.css">
+</head><body id="page"><h1>Stored starter preview</h1>
+<img src="_uploads/fallback.svg" srcset="./_uploads/artwork.svg?v=1 1x" alt="Starter artwork">
+<img src="_uploads/relative.svg" alt="Relative artwork">
+<div style="background-image: url(/_uploads/background.svg)">Inline artwork</div>
+<div id="linked">Linked artwork</div></body></html>`
+
 async function mockMarketplace(page: Page) {
 	const liveNavigations: string[] = []
 	const credentialLeaks: string[] = []
@@ -34,8 +42,7 @@ async function mockMarketplace(page: Page) {
 			return route.fulfill({
 				status: url.pathname.includes(failedPreview.id) ? 404 : 200,
 				contentType: 'text/html', body: url.pathname.includes(unassigned.id)
-					? '<h1>Stored starter preview</h1><img src="/_uploads/fallback.svg" srcset="/_uploads/artwork.svg?v=1 1x" alt="Starter artwork"><div style="background-image: url(/_uploads/background.svg)"></div>'
-					: snapshot,
+					? unassignedSnapshot : snapshot,
 				headers: { 'Access-Control-Allow-Origin': '*', 'Content-Security-Policy': "frame-ancestors 'self'" }
 			})
 		}
@@ -48,7 +55,11 @@ async function mockMarketplace(page: Page) {
 		const request = route.request()
 		const url = new URL(request.url())
 		uploadRequests.push({ path: url.pathname + (url.searchParams.has('v') ? '?v=' + url.searchParams.get('v') : ''), site: url.searchParams.get('_site'), referrer: request.headers().referer })
-		return route.fulfill({ status: url.searchParams.get('_site') === unassigned.id ? 200 : 404, contentType: 'image/svg+xml', body: uploadSVG })
+		const status = url.searchParams.get('_site') === unassigned.id ? 200 : 404
+		if (url.pathname.endsWith('.css')) {
+			return route.fulfill({ status, contentType: 'text/css', body: '#linked { background-image: url(/_uploads/linked.svg) }', headers: { 'Access-Control-Allow-Origin': '*' } })
+		}
+		return route.fulfill({ status, contentType: 'image/svg+xml', body: uploadSVG })
 	})
 	await page.route(`${liveSite}/**`, route => {
 		if (route.request().isNavigationRequest()) liveNavigations.push(route.request().url())
@@ -95,8 +106,16 @@ test('Unassigned starters load their uploads without sending a referrer', async 
 	await expect(card).toHaveAttribute('href', `${marketplace}/?_site=${unassigned.id}`)
 	const iframe = card.locator('iframe')
 	await expect(iframe).toHaveAttribute('sandbox', '')
-	await expect.poll(() => iframe.contentFrame().getByAltText('Starter artwork').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24)
-	await expect.poll(() => uploadRequests.filter(request => request.site === unassigned.id).map(request => request.path)).toEqual(expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/background.svg']))
+	const frame = iframe.contentFrame()
+	await expect(frame.locator('html')).toHaveAttribute('lang', 'fr')
+	await expect(frame.locator('body')).toHaveAttribute('id', 'page')
+	await expect(frame.getByRole('heading')).toHaveCSS('color', 'rgb(20, 40, 60)')
+	for (const alt of ['Starter artwork', 'Relative artwork']) {
+		await expect.poll(() => frame.getByAltText(alt).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24)
+	}
+	await expect.poll(() => uploadRequests.filter(request => request.site === unassigned.id).map(request => request.path)).toEqual(
+		expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/relative.svg', '/_uploads/background.svg', '/_uploads/starter.css', '/_uploads/linked.svg'])
+	)
 	expect(uploadRequests.every(request => request.site === unassigned.id && !request.referrer)).toBe(true)
 })
 

@@ -21,7 +21,8 @@
 				.then(async response => {
 					if (!response.ok) throw new Error('Preview unavailable')
 					const html = await response.text()
-					if (active) preview_document = marketplace_preview_document(html, base)
+					const snapshot = await marketplace_preview_document(html, base, controller.signal)
+					if (active) preview_document = snapshot
 				})
 				.catch(() => { if (active) status = 'Preview unavailable' })
 				.finally(() => clearTimeout(timeout))
