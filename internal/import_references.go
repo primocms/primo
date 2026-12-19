@@ -18,7 +18,7 @@ func validateImportPageReferences(app core.App, site *core.Record, files map[str
 	if err != nil {
 		return err
 	}
-	blocks := importRecordLookup(symbols, nil)
+	blocks, _ := importRecordLookup(snapshotFolders(symbols, exportRecordFolders(symbols)), nil)
 	for _, folder := range findDirectories(files, "blocks/") {
 		prefix := "blocks/" + folder + "/"
 		if files[prefix+"config.yaml"] == nil && files[prefix+"component.svelte"] == nil && files[prefix+"fields.yaml"] == nil {
@@ -150,36 +150,79 @@ func remapImportedPagePaths(paths map[string]string, destinations map[string]str
 	return result
 }
 
-// importRecordLookup indexes legacy names, assigned export folders, and exact
-// stored folders in increasing priority. Partial imports use the same folder
-// assignments even before a full import persists them.
-func importRecordLookup(records []*core.Record, folderToDisplayName map[string]string) map[string]string {
+type importedFolder struct {
+	folder string
+	name   string
+	id     string
+}
+
+type storedFolder struct {
+	importedFolder
+	assigned string
+}
+
+func snapshotFolders(records []*core.Record, assigned map[string]string) []storedFolder {
+	snapshot := make([]storedFolder, 0, len(records))
+	for _, record := range records {
+		snapshot = append(snapshot, storedFolder{
+			importedFolder: importedFolder{id: record.Id, name: record.GetString("name"), folder: record.GetString("folder")},
+			assigned:       assigned[record.Id],
+		})
+	}
+	return snapshot
+}
+
+// Resolve omitted records with their pre-import folders. Replacing a record
+// retires its old aliases; explicit folders in the import take precedence.
+func importRecordLookup(records []storedFolder, imported []importedFolder) (map[string]string, map[string]string) {
 	result := make(map[string]string)
-	for _, record := range records {
-		name := record.GetString("name")
-		for _, key := range []string{name, strings.ToLower(name), sanitizeFilename(name)} {
-			result[key] = record.Id
-		}
+	folders := make(map[string]string)
+	replaced := make(map[string]bool, len(imported))
+	for _, record := range imported {
+		replaced[record.id] = true
 	}
-	for folder, name := range folderToDisplayName {
-		if id := result[name]; id != "" {
-			result[folder] = id
-			result[strings.ToLower(folder)] = id
-		}
-	}
-	folders := exportRecordFolders(records)
-	for _, record := range records {
-		result[strings.ToLower(folders[record.Id])] = record.Id
-	}
-	for _, record := range records {
-		if folder := record.GetString("folder"); folder != "" {
-			result[folder] = record.Id
+	addName := func(name, id string) {
+		if name != "" {
+			for _, key := range []string{name, strings.ToLower(name), sanitizeFilename(name)} {
+				result[key] = id
+			}
 		}
 	}
 	for _, record := range records {
-		result[folders[record.Id]] = record.Id
+		if !replaced[record.id] {
+			addName(record.name, record.id)
+			if record.folder == "" {
+				// A retry of a partial pull/push may still use the ID suffix
+				// after another block moved and freed the unsuffixed folder.
+				stem := sanitizeFilename(record.name)
+				if stem != "" {
+					folders[fitExportFolder(stem, "-"+record.id)] = record.id
+				}
+			}
+			folders[strings.ToLower(record.assigned)] = record.id
+		}
 	}
-	return result
+	for _, record := range records {
+		if record.folder != "" && !replaced[record.id] {
+			folders[record.folder] = record.id
+		}
+	}
+	for _, record := range records {
+		if !replaced[record.id] {
+			folders[record.assigned] = record.id
+		}
+	}
+	for _, record := range imported {
+		addName(record.name, record.id)
+		folders[strings.ToLower(record.folder)] = record.id
+	}
+	for _, record := range imported {
+		folders[record.folder] = record.id
+	}
+	for folder, id := range folders {
+		result[folder] = id
+	}
+	return result, folders
 }
 
 // Index the records that existed before the import. New records in an archive

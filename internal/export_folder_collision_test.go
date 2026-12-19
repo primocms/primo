@@ -132,6 +132,22 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 		t.Fatal("page-only import changed the block")
 	}
 
+	// Moving the other block must not reassign omitted block folders between
+	// preflight and writing the page.
+	moved := zipFiles(t, map[string]string{
+		"blocks/moved/config.yaml": readZipFile(t, archive, "blocks/basic/config.yaml"),
+		pagePath:                   strings.Replace(page, "name: Second", "name: Moved fixture", 1),
+	})
+	importZip(app, site, moved)
+	importZip(app, site, moved)
+	section = find(app, "page_sections", "page = {:page}", dbx.Params{"page": imported.Id})
+	if section.GetString("symbol") != secondBlock {
+		t.Fatal("moving a block changed the omitted block's reference")
+	}
+	importZip(app, site, zipFiles(t, map[string]string{
+		"blocks/basic/config.yaml": readZipFile(t, archive, "blocks/basic/config.yaml"),
+	}))
+
 	// Page-type-only pushes must also resolve allowed blocks and layout slots
 	// when the corresponding block is absent from the archive.
 	base := "page-types/" + secondTypeFolder + "/"
@@ -199,5 +215,24 @@ func TestExportFolderPreservesOlderNameAndFitsSuffix(t *testing.T) {
 	unicode := fitExportFolder(strings.Repeat("ñ", 190), "-"+newer.Id)
 	if !utf8.ValidString(unicode) || len(unicode) > 255 || !strings.HasSuffix(unicode, "-"+newer.Id) {
 		t.Fatalf("invalid portable suffix: %q (%d bytes)", unicode, len(unicode))
+	}
+}
+
+func TestImportedFolderLookupRetiresSupersededAliases(t *testing.T) {
+	collection := core.NewBaseCollection("folders")
+	for _, name := range []string{"name", "folder"} {
+		collection.Fields.Add(&core.TextField{Name: name})
+	}
+	original := core.NewRecord(collection)
+	original.Id = "aaa000000000000"
+	original.Set("name", "Original")
+	original.Set("folder", "old")
+
+	lookup, folders := importRecordLookup([]storedFolder{{importedFolder: importedFolder{folder: "old", name: "Original", id: original.Id}, assigned: "old"}}, []importedFolder{
+		{folder: "new", name: "Original", id: original.Id},
+		{folder: "b", name: "old", id: "zzz000000000000"},
+	})
+	if folders["old"] != "" || lookup["old"] != "zzz000000000000" || lookup["new"] != original.Id {
+		t.Fatalf("stale folder bindings: lookup = %v, folders = %v", lookup, folders)
 	}
 }
