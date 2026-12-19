@@ -185,6 +185,9 @@ func TestSiteExportRoundTripsDuplicateRecordNames(t *testing.T) {
 	if fieldConfig["field"] != pageField.Id {
 		t.Fatalf("block-only import lost the page field: %v", fieldConfig)
 	}
+	if block, err := app.FindRecordById("site_symbols", secondBlock); err != nil || block.GetString("name") != "Basic" {
+		t.Fatalf("block-only import without config changed the display name: %v", err)
+	}
 
 	importZip(app, site, archive)
 	checkIDs(export(app, site))
@@ -205,10 +208,16 @@ func TestImportFoldersPreserveExactAndReservedIdentities(t *testing.T) {
 	other.Set("folder", "Basic")
 	records := []*core.Record{original, other}
 	lookup := importRecordLookup(snapshotFolders(records, exportRecordFolders(records)), []importedFolder{{folder: "Basic", name: "Other", id: other.Id}})
-	if lookup["basic"] != original.Id || lookup["Basic"] != other.Id {
+	if lookup.resolve("basic") != original.Id || lookup.resolve("Basic") != other.Id {
 		t.Fatalf("lowercase alias overrode an exact folder: %v", lookup)
 	}
 
+	moved := importRecordLookup(snapshotFolders(records, exportRecordFolders(records)), []importedFolder{{folder: "moved", name: "Original", id: original.Id}})
+	for _, folder := range []string{"Basic-" + other.Id, "Basic-" + other.Id + "-2"} {
+		if moved.resolve(folder) != other.Id {
+			t.Fatalf("lost formerly assigned folder %q", folder)
+		}
+	}
 	index := indexImportFolderRecords(records, []string{"Basic"}, nil, "blocks/")
 	if matched := index.match("", "Basic", ""); matched != other {
 		t.Fatalf("exact stored folder matched %v, want %s", matched, other.Id)
@@ -263,7 +272,7 @@ func TestImportedFolderLookupRetiresSupersededAliases(t *testing.T) {
 		{folder: "new", name: "Original", id: original.Id},
 		{folder: "b", name: "old", id: "zzz000000000000"},
 	})
-	if lookup["old"] != "zzz000000000000" || lookup["new"] != original.Id {
+	if lookup.resolve("old") != "zzz000000000000" || lookup.resolve("new") != original.Id {
 		t.Fatalf("stale folder bindings: %v", lookup)
 	}
 }

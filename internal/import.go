@@ -896,11 +896,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 				fieldsByPageType[pageType.Id] = keys
 			}
 		}
-		for alias, id := range pageTypeNameToId {
-			if fields := fieldsByPageType[id]; fields != nil {
-				pageTypeFieldKeyToId[alias] = fields
-			}
-		}
+		pageTypeFieldKeyToId = fieldsByPageType
 	}
 
 	// Process blocks
@@ -952,6 +948,10 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 		if displayName == "" {
 			displayName = blockName
 		}
+		existing := symbolRecords.match(blockConfig.ID, blockName, displayName)
+		if configData == nil && existing != nil {
+			displayName = existing.GetString("name")
+		}
 
 		if contentData != nil {
 			if contentMap, err := parseContentMap(contentData, contentIsYaml); err == nil && contentMap != nil {
@@ -964,8 +964,6 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 				}
 			}
 		}
-
-		existing := symbolRecords.match(blockConfig.ID, blockName, displayName)
 
 		if existing == nil {
 			diff.Blocks.Added = append(diff.Blocks.Added, displayName)
@@ -1405,7 +1403,7 @@ func flattenSubfields(fields []map[string]interface{}, parentKey string) []map[s
 	return result
 }
 
-func importBlock(app core.App, site *core.Record, folderName, displayName string, componentData []byte, blockFields []interface{}, contentData []byte, contentIsYaml bool, existing *core.Record, pathToPageId map[string]string, siteFieldKeyToId map[string]string, pageTypeNameToId map[string]string, pageTypeFieldKeyToId map[string]map[string]string, warnings *[]ImportWarning, sourceFile string) (string, error) {
+func importBlock(app core.App, site *core.Record, folderName, displayName string, componentData []byte, blockFields []interface{}, contentData []byte, contentIsYaml bool, existing *core.Record, pathToPageId map[string]string, siteFieldKeyToId map[string]string, pageTypeNameToId importReferenceLookup, pageTypeFieldKeyToId map[string]map[string]string, warnings *[]ImportWarning, sourceFile string) (string, error) {
 	symbolsColl, err := app.FindCollectionByNameOrId("site_symbols")
 	if err != nil {
 		return "", err
@@ -1546,7 +1544,7 @@ func importBlock(app core.App, site *core.Record, folderName, displayName string
 				if fieldType == "page-list" || fieldType == "page" {
 					if configMap, ok := config.(map[string]interface{}); ok {
 						if ptName, ok := configMap["page_type"].(string); ok && ptName != "" {
-							if ptId, found := pageTypeNameToId[ptName]; found {
+							if ptId := pageTypeNameToId.resolve(ptName); ptId != "" {
 								configMap["page_type"] = ptId
 							}
 						}
@@ -1559,7 +1557,7 @@ func importBlock(app core.App, site *core.Record, folderName, displayName string
 				if fieldType == "page-field" {
 					if configMap, ok := config.(map[string]interface{}); ok {
 						if ref, ok := configMap["field"].(string); ok && ref != "" {
-							resolved, warning := resolvePageFieldRef(ref, pageTypeFieldKeyToId, sourceFile, fmt.Sprintf("%s.config.field", fieldKey), fieldKey, displayName)
+							resolved, warning := resolvePageFieldRef(ref, pageTypeNameToId, pageTypeFieldKeyToId, sourceFile, fmt.Sprintf("%s.config.field", fieldKey), fieldKey, displayName)
 							if resolved != "" {
 								configMap["field"] = resolved
 							}
@@ -2110,7 +2108,7 @@ func rekeyPage(app core.App, oldPage *core.Record, newId string) error {
 // importPage reconciles a page at its file-derived route, retaining existing
 // section identities and resolving blocks already stored on the site. It
 // returns the page and section IDs for source-file writeback.
-func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []byte, existing *core.Record, symbolByName, pageTypeNameToId map[string]string, parentId string, pagePath string, warnings *[]ImportWarning) (string, []string, error) {
+func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []byte, existing *core.Record, symbolByName, pageTypeNameToId importReferenceLookup, parentId string, pagePath string, warnings *[]ImportWarning) (string, []string, error) {
 	// Derive slug from file path (last segment)
 	// e.g., "menu" -> "menu", "about/team" -> "team", "" -> ""
 	slug := pagePath
@@ -2245,7 +2243,7 @@ func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []by
 	page.Set("slug", slug)
 	page.Set("parent", parentId)
 
-	if pageTypeID := pageTypeNameToId[pageData.PageType]; pageTypeID != "" {
+	if pageTypeID := pageTypeNameToId.resolve(pageData.PageType); pageTypeID != "" {
 		page.Set("page_type", pageTypeID)
 	}
 
@@ -2411,11 +2409,7 @@ func importPage(app core.App, site *core.Record, pageData ExportedPage, raw []by
 
 		for i, sectionData := range pageData.Sections {
 			blockName := getString(sectionData, "block")
-			symbolId := symbolByName[blockName]
-			if symbolId == "" {
-				// Try lowercase lookup
-				symbolId = symbolByName[strings.ToLower(blockName)]
-			}
+			symbolId := symbolByName.resolve(blockName)
 			if symbolId == "" {
 				return "", nil, fmt.Errorf("%s: sections[%d].block references unknown block %q", sourceFile, i, blockName)
 			}
@@ -2587,13 +2581,13 @@ func importSiteFields(app core.App, site *core.Record, data []byte) error {
 // type ahead of block import, returning a key -> ID map for page-field
 // resolution in blocks. The full importPageType still runs in pass 2 and
 // re-processes these rows idempotently.
-func importPageTypeFieldsOnly(app core.App, pageType *core.Record, ptFields []interface{}, pageTypeNameToId map[string]string) (map[string]string, error) {
+func importPageTypeFieldsOnly(app core.App, pageType *core.Record, ptFields []interface{}, pageTypeNameToId importReferenceLookup) (map[string]string, error) {
 	return importPageTypeFields(app, pageType, ptFields, pageTypeNameToId, false)
 }
 
 // Both import passes match fields by full ancestry so same-named children
 // cannot overwrite one another or be deleted during the second pass.
-func importPageTypeFields(app core.App, pageType *core.Record, ptFields []interface{}, pageTypeNameToId map[string]string, prune bool) (map[string]string, error) {
+func importPageTypeFields(app core.App, pageType *core.Record, ptFields []interface{}, pageTypeNameToId importReferenceLookup, prune bool) (map[string]string, error) {
 	keyToId := make(map[string]string)
 
 	fieldsColl, err := app.FindCollectionByNameOrId("page_type_fields")
@@ -2653,7 +2647,7 @@ func importPageTypeFields(app core.App, pageType *core.Record, ptFields []interf
 			if ptFieldType == "page-list" || ptFieldType == "page" {
 				if configMap, ok := ptFieldConfig.(map[string]interface{}); ok {
 					if ptName, ok := configMap["page_type"].(string); ok && ptName != "" {
-						if ptId, found := pageTypeNameToId[ptName]; found {
+						if ptId := pageTypeNameToId.resolve(ptName); ptId != "" {
 							configMap["page_type"] = ptId
 						}
 					}
@@ -2776,11 +2770,11 @@ func warnUnknownPageContent(values map[string]interface{}, fields []*core.Record
 // is exactly one matching field across all page types in the import (else the
 // reference is ambiguous and we leave the raw value in place so the editor
 // surfaces "Unknown field").
-func resolvePageFieldRef(ref string, pageTypeFieldKeyToId map[string]map[string]string, sourceFile, path, fieldKey, blockName string) (string, *ImportWarning) {
+func resolvePageFieldRef(ref string, pageTypes importReferenceLookup, pageTypeFieldKeyToId map[string]map[string]string, sourceFile, path, fieldKey, blockName string) (string, *ImportWarning) {
 	if idx := strings.Index(ref, "--"); idx >= 0 {
 		ptKey := ref[:idx]
 		fk := ref[idx+2:]
-		fields, ok := pageTypeFieldKeyToId[ptKey]
+		fields, ok := pageTypeFieldKeyToId[pageTypes.resolve(ptKey)]
 		if !ok {
 			return "", &ImportWarning{
 				Kind:    "orphaned_page_field",
@@ -3106,7 +3100,7 @@ func parseComponent(code string) (html, css, js string) {
 // importPageType reconciles a page type’s fields, allowed blocks, and supplied
 // layout using stable block folder keys. An omitted layout leaves existing
 // shared sections intact.
-func importPageType(app core.App, site *core.Record, ptFolder string, ptData ExportedPageType, ptFields []interface{}, existing *core.Record, symbolByName map[string]string, layoutData *ExportedLayout, ptHead *string, ptFoot *string, pageTypeNameToId map[string]string, blockDefaultContent map[string]map[string]interface{}, warnings *[]ImportWarning) error {
+func importPageType(app core.App, site *core.Record, ptFolder string, ptData ExportedPageType, ptFields []interface{}, existing *core.Record, symbolByName importReferenceLookup, layoutData *ExportedLayout, ptHead *string, ptFoot *string, pageTypeNameToId importReferenceLookup, blockDefaultContent map[string]map[string]interface{}, warnings *[]ImportWarning) error {
 	configPath := fmt.Sprintf("page-types/%s/config.yaml", ptFolder)
 	layoutPath := fmt.Sprintf("page-types/%s/layout.yaml", ptFolder)
 	ptColl, err := app.FindCollectionByNameOrId("page_types")
@@ -3174,10 +3168,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 	// so we can delete the rest at the end.
 	wantedSymbolIds := make(map[string]bool)
 	for i, blockName := range ptData.AllowedBlocks {
-		symbolId := symbolByName[blockName]
-		if symbolId == "" {
-			symbolId = symbolByName[strings.ToLower(blockName)]
-		}
+		symbolId := symbolByName.resolve(blockName)
 		if symbolId == "" {
 			*warnings = append(*warnings, ImportWarning{
 				Kind:    "missing_symbol",
@@ -3261,10 +3252,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 
 		// Import header sections
 		for i, sectionData := range layoutData.Header {
-			symbolId := symbolByName[sectionData.Block]
-			if symbolId == "" {
-				symbolId = symbolByName[strings.ToLower(sectionData.Block)]
-			}
+			symbolId := symbolByName.resolve(sectionData.Block)
 			if symbolId == "" {
 				*warnings = append(*warnings, ImportWarning{
 					Kind:    "missing_symbol",
@@ -3305,10 +3293,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 		// design (e.g. a one-off hero), so we only warn when the block is not a
 		// registered symbol at all.
 		for i, sectionData := range layoutData.Body {
-			symbolId := symbolByName[sectionData.Block]
-			if symbolId == "" {
-				symbolId = symbolByName[strings.ToLower(sectionData.Block)]
-			}
+			symbolId := symbolByName.resolve(sectionData.Block)
 			if symbolId == "" {
 				*warnings = append(*warnings, ImportWarning{
 					Kind:    "missing_symbol",
@@ -3342,10 +3327,7 @@ func importPageType(app core.App, site *core.Record, ptFolder string, ptData Exp
 
 		// Import footer sections
 		for i, sectionData := range layoutData.Footer {
-			symbolId := symbolByName[sectionData.Block]
-			if symbolId == "" {
-				symbolId = symbolByName[strings.ToLower(sectionData.Block)]
-			}
+			symbolId := symbolByName.resolve(sectionData.Block)
 			if symbolId == "" {
 				*warnings = append(*warnings, ImportWarning{
 					Kind:    "missing_symbol",
@@ -4088,7 +4070,7 @@ func warnNestedSectionContent(field *core.Record, value interface{}, children ma
 	}
 }
 
-func warnUnchangedPageSections(app core.App, page ExportedPage, route string, lookup map[string]string, warnings *[]ImportWarning) error {
+func warnUnchangedPageSections(app core.App, page ExportedPage, route string, lookup importReferenceLookup, warnings *[]ImportWarning) error {
 	if warnings == nil || len(page.Sections) == 0 {
 		return nil
 	}
@@ -4098,10 +4080,7 @@ func warnUnchangedPageSections(app core.App, page ExportedPage, route string, lo
 	file := "pages/" + route + ".yaml"
 	for index, section := range page.Sections {
 		block := getString(section, "block")
-		id := lookup[block]
-		if id == "" {
-			id = lookup[strings.ToLower(block)]
-		}
+		id := lookup.resolve(block)
 		fields, err := app.FindRecordsByFilter("site_symbol_fields", "symbol = {:symbol}", "", 0, 0, dbx.Params{"symbol": id})
 		if err != nil {
 			return err

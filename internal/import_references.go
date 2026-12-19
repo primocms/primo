@@ -2,6 +2,7 @@ package internal
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -35,7 +36,7 @@ func validateImportPageReferences(app core.App, site *core.Record, files map[str
 			name = folder
 		}
 		for _, key := range []string{folder, strings.ToLower(folder), name, strings.ToLower(name), sanitizeFilename(name)} {
-			blocks[key] = folder
+			blocks.byName[key] = folder
 		}
 	}
 	paths, err := buildPagePathMap(app, site.Id)
@@ -115,7 +116,7 @@ func validateImportPageReferences(app core.App, site *core.Record, files map[str
 		}
 		for index, section := range item.page.Sections {
 			block := getString(section, "block")
-			if blocks[block] == "" && blocks[strings.ToLower(block)] == "" {
+			if blocks.resolve(block) == "" {
 				return fmt.Errorf("%s: sections[%d].block references unknown block %q; include blocks/%s/ or correct the reference; no sections were removed", item.file, index, block, block)
 			}
 		}
@@ -172,9 +173,40 @@ func snapshotFolders(records []*core.Record, assigned map[string]string) []store
 	return snapshot
 }
 
+type importReferenceLookup struct {
+	byName map[string]string
+	stored map[string]string // omitted record ID -> exact stored folder
+}
+
+var exportedFolderSuffix = regexp.MustCompile(`-([a-z0-9]{15})(?:-(?:[2-9]|[1-9][0-9]+))?$`)
+
+func exportedFolderID(folder string, stored func(string) string) string {
+	indices := exportedFolderSuffix.FindStringSubmatchIndex(folder)
+	if indices == nil {
+		return ""
+	}
+	id := folder[indices[2]:indices[3]]
+	if stem := stored(id); stem != "" && portableFolderKey(fitExportFolder(stem, folder[indices[0]:])) == portableFolderKey(folder) {
+		return id
+	}
+	return ""
+}
+
+func (lookup importReferenceLookup) resolve(folder string) string {
+	if id := lookup.byName[folder]; id != "" {
+		return id
+	}
+	if id := lookup.byName[strings.ToLower(folder)]; id != "" {
+		return id
+	}
+	// Stored folders retain their exact spelling even if a collision caused
+	// an earlier export to append the ID (and possibly a numeric suffix).
+	return exportedFolderID(folder, func(id string) string { return lookup.stored[id] })
+}
+
 // Resolve omitted records with their pre-import folders. Replacing a record
 // retires its old aliases; explicit folders in the import take precedence.
-func importRecordLookup(records []storedFolder, imported []importedFolder) map[string]string {
+func importRecordLookup(records []storedFolder, imported []importedFolder) importReferenceLookup {
 	result := make(map[string]string)
 	folders := make(map[string]string)
 	replaced := make(map[string]bool, len(imported))
@@ -198,9 +230,11 @@ func importRecordLookup(records []storedFolder, imported []importedFolder) map[s
 		addName(record.name, record.id)
 		folders[strings.ToLower(record.folder)] = record.id
 	}
+	stored := make(map[string]string)
 	for _, record := range records {
 		if record.folder != "" && !replaced[record.id] {
 			folders[record.folder] = record.id
+			stored[record.id] = record.folder
 		}
 	}
 	for _, record := range records {
@@ -214,7 +248,7 @@ func importRecordLookup(records []storedFolder, imported []importedFolder) map[s
 	for folder, id := range folders {
 		result[folder] = id
 	}
-	return result
+	return importReferenceLookup{byName: result, stored: stored}
 }
 
 // A move can free an unsuffixed name and change an omitted record's derived
@@ -309,6 +343,15 @@ func (index importFolderRecords) match(id, folder, displayName string) *core.Rec
 		record = index.byStored[folder]
 		if record == nil {
 			record = index.byFolder[portableFolderKey(folder)]
+		}
+		if record == nil {
+			aliasID := exportedFolderID(folder, func(id string) string {
+				if candidate := index.byID[id]; candidate != nil {
+					return candidate.GetString("folder")
+				}
+				return ""
+			})
+			record = index.byID[aliasID]
 		}
 		if record != nil && index.reserved[record.Id] {
 			return nil
