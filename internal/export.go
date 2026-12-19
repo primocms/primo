@@ -17,6 +17,9 @@ import (
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/core"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
+	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -239,16 +242,13 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 	// (page_type_fields.id -> "<page-type-folder>--<field-key>"). Needed so
 	// page-field references in blocks export as human-friendly compound keys
 	// instead of raw record IDs.
-	pageTypesAll, err := pb.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
+	pageTypes, err := pb.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch page types: %w", err)
 	}
-	pageTypeFolderById := make(map[string]string)
-	for _, pt := range pageTypesAll {
-		pageTypeFolderById[pt.Id] = recordFolder(pt)
-	}
+	pageTypeNames := exportRecordFolders(pageTypes)
 	pageTypeFieldIdToCompound := make(map[string]string)
-	for _, pt := range pageTypesAll {
+	for _, pt := range pageTypes {
 		ptFields, err := pb.FindRecordsByFilter("page_type_fields", "page_type = {:pt}", "+index", 0, 0, dbx.Params{"pt": pt.Id})
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch page type fields: %w", err)
@@ -262,7 +262,7 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 			if key == "" {
 				continue
 			}
-			pageTypeFieldIdToCompound[f.Id] = fmt.Sprintf("%s--%s", pageTypeFolderById[pt.Id], key)
+			pageTypeFieldIdToCompound[f.Id] = fmt.Sprintf("%s--%s", pageTypeNames[pt.Id], key)
 		}
 	}
 
@@ -272,10 +272,9 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 		return nil, fmt.Errorf("failed to fetch symbols: %w", err)
 	}
 
-	symbolNames := make(map[string]string) // id -> name for reference
+	symbolNames := exportRecordFolders(symbols)
 	for _, symbol := range symbols {
-		symbolName := recordFolder(symbol)
-		symbolNames[symbol.Id] = symbolName
+		symbolName := symbolNames[symbol.Id]
 
 		output := exportComponentSource(symbol)
 
@@ -303,7 +302,7 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 
 		exportedFields := make([]map[string]interface{}, 0, len(fields))
 		for _, field := range fields {
-			exportedFields = append(exportedFields, pageTypeRefsToFolders(fieldRecordToMap(field, symbolFieldIdToKey, siteFieldIdToKey, pageTypeFieldIdToCompound), pageTypeFolderById))
+			exportedFields = append(exportedFields, pageTypeRefsToFolders(fieldRecordToMap(field, symbolFieldIdToKey, siteFieldIdToKey, pageTypeFieldIdToCompound), pageTypeNames))
 		}
 
 		blockConfig := ExportedBlockConfig{
@@ -367,15 +366,8 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 	}
 
 	// 3. Export page types
-	pageTypes, err := pb.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch page types: %w", err)
-	}
-
-	pageTypeNames := make(map[string]string) // id -> name
 	for _, pt := range pageTypes {
-		ptName := recordFolder(pt)
-		pageTypeNames[pt.Id] = ptName
+		ptName := pageTypeNames[pt.Id]
 
 		// Fetch allowed blocks (page_type_symbols)
 		ptSymbols, err := pb.FindRecordsByFilter("page_type_symbols", "page_type = {:pt}", "", 0, 0, dbx.Params{"pt": pt.Id})
@@ -412,7 +404,7 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 
 		exportedPTFields := make([]map[string]interface{}, 0, len(ptFields))
 		for _, field := range ptFields {
-			exportedPTFields = append(exportedPTFields, pageTypeRefsToFolders(fieldRecordToMap(field, ptFieldIdToKey, siteFieldIdToKey, pageTypeFieldIdToCompound), pageTypeFolderById))
+			exportedPTFields = append(exportedPTFields, pageTypeRefsToFolders(fieldRecordToMap(field, ptFieldIdToKey, siteFieldIdToKey, pageTypeFieldIdToCompound), pageTypeNames))
 		}
 
 		// config.yaml holds page-type identity and editor metadata only.
@@ -707,7 +699,7 @@ func exportSiteToZip(pb core.App, site *core.Record) ([]byte, error) {
 	// Export site fields with parent resolution
 	exportedSiteFields := make([]map[string]interface{}, 0, len(siteFields))
 	for _, field := range siteFields {
-		exportedSiteFields = append(exportedSiteFields, pageTypeRefsToFolders(fieldRecordToMap(field, siteFieldIdToKey, nil, pageTypeFieldIdToCompound), pageTypeFolderById))
+		exportedSiteFields = append(exportedSiteFields, pageTypeRefsToFolders(fieldRecordToMap(field, siteFieldIdToKey, nil, pageTypeFieldIdToCompound), pageTypeNames))
 	}
 
 	if len(exportedSiteFields) > 0 {
@@ -946,6 +938,49 @@ func writeFileToZip(zw *zip.Writer, filename string, data []byte) error {
 	}
 	_, err = w.Write(data)
 	return err
+}
+
+// exportRecordFolders assigns a unique portable folder to each record. Keep
+// stored folders ahead of derived names and use record IDs for stable ties.
+func exportRecordFolders(records []*core.Record) map[string]string {
+	ordered := append([]*core.Record(nil), records...)
+	sort.Slice(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		aStored, bStored := a.GetString("folder") != "", b.GetString("folder") != ""
+		if aStored != bStored {
+			return aStored
+		}
+		return a.Id < b.Id
+	})
+
+	folders := make(map[string]string, len(records))
+	used := make(map[string]bool, len(records))
+	for _, record := range ordered {
+		folder := recordFolder(record)
+		key := portableFolderKey(folder)
+		if !used[key] {
+			folders[record.Id] = folder
+			used[key] = true
+		}
+	}
+	for _, record := range ordered {
+		if folders[record.Id] != "" {
+			continue
+		}
+		base := recordFolder(record) + "-" + record.Id
+		folder := base
+		for suffix := 2; used[portableFolderKey(folder)]; suffix++ {
+			folder = fmt.Sprintf("%s-%d", base, suffix)
+		}
+		folders[record.Id] = folder
+		used[portableFolderKey(folder)] = true
+	}
+	return folders
+}
+
+// Match the CLI extractor's case-insensitive, Unicode-normalized path keys.
+func portableFolderKey(folder string) string {
+	return cases.Lower(language.Und).String(norm.NFC.String(folder))
 }
 
 // recordFolder returns the folder a block or page type lives in: the folder it

@@ -175,3 +175,62 @@ func importSymbolLookup(symbols []*core.Record, folderToDisplayName map[string]s
 	}
 	return result
 }
+
+// Index the records that existed before the import. New records in an archive
+// may have the same display name, but each folder has its own identity.
+type importFolderRecords struct {
+	byID     map[string]*core.Record
+	byFolder map[string]*core.Record
+	byName   map[string]*core.Record
+	folders  map[string]string
+	incoming map[string]bool
+	claimed  map[string]bool
+}
+
+func indexImportFolderRecords(records []*core.Record, incomingFolders []string) importFolderRecords {
+	index := importFolderRecords{
+		byID:     make(map[string]*core.Record),
+		byFolder: make(map[string]*core.Record),
+		byName:   make(map[string]*core.Record),
+		folders:  exportRecordFolders(records),
+		incoming: make(map[string]bool, len(incomingFolders)),
+		claimed:  make(map[string]bool),
+	}
+	for _, folder := range incomingFolders {
+		index.incoming[portableFolderKey(folder)] = true
+	}
+	for _, record := range records {
+		index.byID[record.Id] = record
+		index.byFolder[portableFolderKey(index.folders[record.Id])] = record
+		for _, name := range []string{record.GetString("name"), sanitizeFilename(record.GetString("name"))} {
+			previous, seen := index.byName[name]
+			if !seen {
+				index.byName[name] = record
+			} else if previous != record {
+				index.byName[name] = nil
+			}
+		}
+	}
+	return index
+}
+
+func (index importFolderRecords) match(id, folder, displayName string) *core.Record {
+	record := index.byID[id]
+	if record == nil {
+		record = index.byFolder[portableFolderKey(folder)]
+	}
+	if record == nil {
+		// Legacy archives can use a record ID or a display name as a key.
+		for _, legacy := range []*core.Record{index.byID[folder], index.byName[displayName], index.byName[folder]} {
+			if legacy != nil && !index.claimed[legacy.Id] && !index.incoming[portableFolderKey(index.folders[legacy.Id])] {
+				record = legacy
+				break
+			}
+		}
+	}
+	if record == nil || index.claimed[record.Id] {
+		return nil
+	}
+	index.claimed[record.Id] = true
+	return record
+}

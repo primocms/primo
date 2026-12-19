@@ -695,11 +695,9 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 
 	// Get existing data for comparison
 	existingSymbols, _ := app.FindRecordsByFilter("site_symbols", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
-	existingSymbolsByName := make(map[string]*core.Record)
-	existingSymbolsById := make(map[string]*core.Record)
-	for _, s := range existingSymbols {
-		existingSymbolsByName[s.GetString("name")] = s
-		existingSymbolsById[s.Id] = s
+	existingPageTypes, err := app.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
+	if err != nil {
+		return nil, fmt.Errorf("failed to load page types: %w", err)
 	}
 
 	// Build slug to page ID map for converting URLs to page references
@@ -735,6 +733,9 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 	// are new in the same ZIP.
 	pageTypeNameToId := make(map[string]string)
 	pageTypeDirs := findDirectories(files, "page-types/")
+	sort.Strings(pageTypeDirs)
+	pageTypeRecords := indexImportFolderRecords(existingPageTypes, pageTypeDirs)
+	pageTypeFolderIDs := make(map[string]string, len(pageTypeDirs))
 
 	// Pass 1: ensure page-type records exist and populate the name -> ID map.
 	type ptImportPlan struct {
@@ -791,27 +792,11 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 			ptData.AllowedBlocks = layoutData.AllowedBlocks
 		}
 
-		pageTypeId := ptData.ID
-
-		// Find existing page type by ID, name, or folder.
-		var existingPt *core.Record
-		if pageTypeId != "" {
-			existingPt, _ = app.FindFirstRecordByFilter("page_types", "site = {:site} && id = {:id}", dbx.Params{"site": siteId, "id": pageTypeId})
-		}
+		existingPt := pageTypeRecords.match(ptData.ID, ptName, ptData.Name)
 		if existingPt == nil {
-			existingPt, _ = app.FindFirstRecordByFilter("page_types", "site = {:site} && folder = {:folder}", dbx.Params{"site": siteId, "folder": ptName})
-		}
-		if existingPt == nil {
-			existingPt, _ = app.FindFirstRecordByFilter("page_types", "site = {:site} && name = {:name}", dbx.Params{"site": siteId, "name": ptData.Name})
-		}
-		if existingPt == nil {
-			allPts, _ := app.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
-			for _, candidate := range allPts {
-				if sanitizeFilename(candidate.GetString("name")) == ptName {
-					existingPt = candidate
-					break
-				}
-			}
+			diff.PageTypes.Added = append(diff.PageTypes.Added, ptData.Name)
+		} else {
+			diff.PageTypes.Modified = append(diff.PageTypes.Modified, ptData.Name)
 		}
 
 		// Ensure the record exists so the name->ID map covers every page type
@@ -831,7 +816,7 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 		}
 
 		if existingPt != nil {
-			pageTypeNameToId[ptName] = existingPt.Id                        // folder name -> ID
+			pageTypeFolderIDs[ptName] = existingPt.Id                       // folder name -> ID
 			pageTypeNameToId[ptData.Name] = existingPt.Id                   // display name -> ID
 			pageTypeNameToId[sanitizeFilename(ptData.Name)] = existingPt.Id // sanitized name -> ID
 			if !previewOnly {
@@ -869,6 +854,10 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 		})
 	}
 
+	for folder, id := range pageTypeFolderIDs {
+		pageTypeNameToId[folder] = id
+	}
+
 	// Pre-import page_type_fields rows so blocks can resolve page-field
 	// references (compound "<page-type>--<field-key>") to record IDs while
 	// they import. The full importPageType still runs in pass 2; calling it
@@ -884,13 +873,18 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 				return nil, fmt.Errorf("failed to pre-import page type fields for %s: %w", plan.ptData.Name, err)
 			}
 			pageTypeFieldKeyToId[plan.ptName] = fieldKeyToId
-			pageTypeFieldKeyToId[plan.ptData.Name] = fieldKeyToId
-			pageTypeFieldKeyToId[sanitizeFilename(plan.ptData.Name)] = fieldKeyToId
+			for _, alias := range []string{plan.ptData.Name, sanitizeFilename(plan.ptData.Name)} {
+				if pageTypeFolderIDs[alias] == "" {
+					pageTypeFieldKeyToId[alias] = fieldKeyToId
+				}
+			}
 		}
 	}
 
 	// Process blocks
 	blockDirs := findDirectories(files, "blocks/")
+	sort.Strings(blockDirs)
+	symbolRecords := indexImportFolderRecords(existingSymbols, blockDirs)
 	folderToDisplayName := make(map[string]string)
 	blockDefaultContent := make(map[string]map[string]interface{})
 	for _, blockName := range blockDirs {
@@ -942,42 +936,15 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 			if contentMap, err := parseContentMap(contentData, contentIsYaml); err == nil && contentMap != nil {
 				blockDefaultContent[blockName] = contentMap
 				blockDefaultContent[strings.ToLower(blockName)] = contentMap
-				blockDefaultContent[displayName] = contentMap
-				blockDefaultContent[sanitizeFilename(displayName)] = contentMap
+				for _, alias := range []string{displayName, sanitizeFilename(displayName)} {
+					if !symbolRecords.incoming[portableFolderKey(alias)] {
+						blockDefaultContent[alias] = contentMap
+					}
+				}
 			}
 		}
 
-		existing := existingSymbolsById[blockConfig.ID]
-		if existing == nil {
-			// The folder is the stable key; the display name can change freely.
-			for _, s := range existingSymbols {
-				if s.GetString("folder") == blockName {
-					existing = s
-					break
-				}
-			}
-		}
-		if existing == nil {
-			existing = existingSymbolsByName[displayName]
-		}
-		if existing == nil {
-			// Check by folder name too
-			for _, s := range existingSymbols {
-				if sanitizeFilename(s.GetString("name")) == blockName {
-					existing = s
-					break
-				}
-			}
-		}
-		// Also check if the symbol ID matches the folder name (for exports that use ID as folder)
-		if existing == nil {
-			for _, s := range existingSymbols {
-				if s.Id == blockName {
-					existing = s
-					break
-				}
-			}
-		}
+		existing := symbolRecords.match(blockConfig.ID, blockName, displayName)
 
 		if existing == nil {
 			diff.Blocks.Added = append(diff.Blocks.Added, displayName)
@@ -1017,42 +984,6 @@ func processImport(app core.App, site *core.Record, zipData []byte, previewOnly 
 				return nil, fmt.Errorf("failed to import page type %s: %w", plan.ptData.Name, err)
 			}
 		}
-	}
-
-	// Process page types (for diff tracking - actual import happened earlier)
-	pageTypeDirs = findDirectories(files, "page-types/")
-	for _, ptName := range pageTypeDirs {
-		configPath := fmt.Sprintf("page-types/%s/config.yaml", ptName)
-		configData := files[configPath]
-		if configData == nil {
-			continue
-		}
-
-		var ptData ExportedPageType
-		if err := yaml.Unmarshal(configData, &ptData); err != nil {
-			continue
-		}
-
-		// Find existing page type by name or id
-		existingPt, _ := app.FindFirstRecordByFilter("page_types", "site = {:site} && name = {:name}", dbx.Params{"site": siteId, "name": ptData.Name})
-		if existingPt == nil {
-			// Try by sanitized name
-			allPts, _ := app.FindRecordsByFilter("page_types", "site = {:site}", "", 0, 0, dbx.Params{"site": siteId})
-			for _, candidate := range allPts {
-				if sanitizeFilename(candidate.GetString("name")) == ptName {
-					existingPt = candidate
-					break
-				}
-			}
-		}
-
-		if existingPt == nil {
-			diff.PageTypes.Added = append(diff.PageTypes.Added, ptData.Name)
-		} else {
-			diff.PageTypes.Modified = append(diff.PageTypes.Modified, ptData.Name)
-		}
-		// Note: actual import happens after blocks so same-ZIP block additions
-		// are visible to allowed_blocks and layout.yaml.
 	}
 
 	// Process pages - collect and sort by depth to import parents before children
