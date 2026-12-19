@@ -24,9 +24,9 @@ const unassignedSnapshot = `<!doctype html><html lang="fr"><head>
 <img src="_uploads/fallback.svg" srcset="./_uploads/artwork.svg?v=1 1x" alt="Starter artwork">
 <img src="_uploads/relative.svg" alt="Relative artwork">
 <div style="background-image: url(/_uploads/background.svg)">Inline artwork</div>
-<div id="linked">Linked artwork</div></body></html>`
+<div id="linked">Linked artwork</div><div id="nested">Imported artwork</div></body></html>`
 
-async function mockMarketplace(page: Page, { failStylesheet = false } = {}) {
+async function mockMarketplace(page: Page, { failStylesheet = false, cycleStylesheet = false } = {}) {
 	const liveNavigations: string[] = []
 	const credentialLeaks: string[] = []
 	const activeRequests: string[] = []
@@ -71,7 +71,9 @@ async function mockMarketplace(page: Page, { failStylesheet = false } = {}) {
 				status: failStylesheet ? 503 : status,
 				contentType: 'text/css',
 				body: url.pathname.endsWith('/case.css')
-					? '#linked { color: rgb(11, 22, 33) }'
+					? cycleStylesheet
+						? '@import "/_uploads/starter.css";'
+						: '#linked { color: rgb(11, 22, 33) } #nested { background-image: url(/_uploads/imported.svg) }'
 					: '@IMPORT "/_uploads/case.css"; /*' + 'url('.repeat(16000) + '*/ #linked { background-image: url(/_uploads/linked.svg); filter: url(#shadow); }',
 				headers: { 'Access-Control-Allow-Origin': '*' }
 			})
@@ -131,7 +133,7 @@ test('Unassigned starters load their uploads without sending a referrer', async 
 		await expect.poll(() => frame.getByAltText(alt).evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24)
 	}
 	await expect.poll(() => uploadRequests.filter(request => request.site === unassigned.id).map(request => request.path)).toEqual(
-		expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/relative.svg', '/_uploads/background.svg', '/_uploads/starter.css', '/_uploads/linked.svg', '/_uploads/case.css'])
+		expect.arrayContaining(['/_uploads/artwork.svg?v=1', '/_uploads/relative.svg', '/_uploads/background.svg', '/_uploads/starter.css', '/_uploads/linked.svg', '/_uploads/case.css', '/_uploads/imported.svg'])
 	)
 	await expect(frame.locator('#linked')).toHaveCSS('color', 'rgb(11, 22, 33)')
 	expect(await frame.locator('style').evaluateAll(styles => styles.some(style => style.textContent?.includes('filter: url(#shadow)')))).toBe(true)
@@ -148,6 +150,15 @@ test('An unavailable uploaded stylesheet falls back to the live preview link', a
 	await expect(card.locator('iframe')).toHaveCount(0)
 	await expect(card).toHaveAttribute('href', `${marketplace}/?_site=${unassigned.id}`)
 	await canceled
+})
+
+test('A stylesheet import cycle falls back without refetching the cycle', async ({ page }) => {
+	const { uploadRequests } = await mockMarketplace(page, { cycleStylesheet: true })
+	await loginAsDeveloperAtDashboard(page)
+	await page.getByRole('button', { name: 'Marketplace', exact: true }).click()
+	const card = page.getByRole('link', { name: 'Preview Unassigned Preview (opens in a new tab)' })
+	await expect(card.getByRole('status')).toHaveText('Preview unavailable')
+	expect(uploadRequests.map(request => request.path)).toEqual(['/_uploads/starter.css', '/_uploads/case.css'])
 })
 
 test('Create Site uses snapshots for both starter cards and the selected preview', async ({ page }) => {
