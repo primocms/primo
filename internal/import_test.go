@@ -20,12 +20,30 @@ import (
 func TestResolvePageFieldRefEscapesCompoundSuggestion(t *testing.T) {
 	ref := `heading"quoted`
 	fields := map[string]map[string]string{"default": {ref: "field-id"}}
-	id, warning := resolvePageFieldRef(ref, fields, "blocks/hero/fields.yaml", "heading", ref, "hero")
+	aliases := importReferenceLookup{byName: make(map[string]string)}
+	for key := range fields {
+		aliases.byName[key] = key
+	}
+	id, warning := resolvePageFieldRef(ref, aliases, fields, "blocks/hero/fields.yaml", "heading", ref, "hero")
 	if id != "field-id" || warning == nil {
 		t.Fatalf("expected a resolved bare key with a warning, got %q, %#v", id, warning)
 	}
 	if !strings.Contains(warning.Message, `Prefer compound form "<page-type>--heading\"quoted"`) {
 		t.Fatalf("compound suggestion contains an unescaped quote: %s", warning.Message)
+	}
+}
+
+func TestResolvePageFieldRefWithSeparatorsInFolderAndKey(t *testing.T) {
+	aliases := importReferenceLookup{folders: map[string]string{"basic": "a", "basic--duplicate": "b"}}
+	fields := map[string]map[string]string{
+		"a": {"other--title": "field-a"},
+		"b": {"title": "field-b"},
+	}
+	for ref, want := range map[string]string{"basic--other--title": "field-a", "basic--duplicate--title": "field-b"} {
+		got, warning := resolvePageFieldRef(ref, aliases, fields, "fields.yaml", "title", ref, "hero")
+		if got != want || warning != nil {
+			t.Errorf("%s: got %s, %v; want %s", ref, got, warning, want)
+		}
 	}
 }
 
@@ -2323,7 +2341,11 @@ func TestImportPageTreatsDeletedExistingAsNew(t *testing.T) {
 			"content": map[string]interface{}{"heading": "Back"},
 		}},
 	}
-	pageId, sectionIds, err := importPage(app, site, pageData, nil, stale, map[string]string{}, homeId, "wordpress", nil)
+	symbol, err := app.FindFirstRecordByFilter("site_symbols", "site = {:site} && folder = 'hero'", map[string]any{"site": site.Id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageId, sectionIds, err := importPage(app, site, pageData, nil, stale, importReferenceLookup{byName: map[string]string{"hero": symbol.Id}}, importReferenceLookup{byName: map[string]string{"Default": stale.GetString("page_type")}}, homeId, "wordpress", nil)
 	if err != nil {
 		t.Fatalf("importPage with deleted existing: %v", err)
 	}
