@@ -5,7 +5,7 @@ import path from 'node:path'
 
 const names = { mcp: 'primo-mcp', cli: 'primo-cli' }
 const manifest = JSON.parse(await fs.readFile(new URL('../rc8-packages.json', import.meta.url), 'utf8'))
-const useRegistry = process.env.PRIMO_TEST_REGISTRY_PACKAGES === '1'
+const useRegistry = process.env.PRIMO_TEST_REGISTRY_PACKAGES !== '0'
 const lockfile = useRegistry
 	? JSON.parse(await fs.readFile(new URL('../../../package-lock.json', import.meta.url), 'utf8'))
 	: undefined
