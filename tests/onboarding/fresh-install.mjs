@@ -12,6 +12,7 @@ import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { agentSetupPlan } from '../../src/lib/agent-setup.js'
+import { companionArchives, companionVersions } from '../staging/rc8/companion-packages.mjs'
 export const exec = promisify(execFile)
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex')
 export async function freshInstall() {
@@ -130,9 +131,7 @@ export async function freshInstall() {
 		const npm = path.join(root, runtimeRoot, process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : 'lib/node_modules/npm/bin/npm-cli.js')
 		env.PATH = [bin, path.join(prefix, 'node_modules/.bin'), ...(process.platform === 'win32' ? [path.join(process.env.SystemRoot, 'System32')] : [])].join(path.delimiter)
 		assert.equal((await exec(node, ['--version'], { env })).stdout.trim(), 'v' + version)
-		const manifest = JSON.parse(await fs.readFile('tests/staging/rc8-packages.json', 'utf8'))
-		const archives = [manifest.mcp, manifest.cli].map((item) => path.resolve('release/vendor', item.archive))
-		for (const item of [manifest.mcp, manifest.cli]) assert.equal(sha(await fs.readFile(path.resolve('release/vendor', item.archive))), item.sha256, 'candidate package checksum')
+		const archives = Object.values(await companionArchives(root))
 		console.log('Fresh profile: installing exact CLI and MCP archives')
 		stage = 'npm-install'; stageStarted = performance.now()
 		await exec(node, [npm, 'install', '--prefix', prefix, '--no-audit', '--no-fund', '--timing', ...archives], { env, cwd: root, timeout: 180000, maxBuffer: 4 * 1024 * 1024 })
@@ -149,8 +148,8 @@ export async function freshInstall() {
 			child.stderr.on('data', (b) => (child.output += b))
 			return child
 		}
-		assert.equal((await run(['--version'])).stdout.trim(), '0.3.0')
-		assert.equal(JSON.parse(await fs.readFile(path.join(prefix, 'node_modules/primo-mcp/package.json'), 'utf8')).version, '0.1.11')
+		assert.equal((await run(['--version'])).stdout.trim(), companionVersions.cli)
+		assert.equal(JSON.parse(await fs.readFile(path.join(prefix, 'node_modules/primo-mcp/package.json'), 'utf8')).version, companionVersions.mcp)
 		assert.equal(
 			await fs.access(path.join(home, '.primo/tokens.json')).then(
 				() => true,
@@ -210,7 +209,7 @@ export async function freshInstall() {
 		const connect = async (launch = { command: node, args: [mcp] }) => {
 			const client = new Client({ name: 'fresh-agent-acceptance', version: '1.0.0' })
 			await client.connect(new StdioClientTransport({ ...launch, cwd: work, env: { ...env, PATH: empty }, stderr: 'pipe' }))
-			assert.equal(client.getServerVersion().version, '0.1.11')
+			assert.equal(client.getServerVersion().version, companionVersions.mcp)
 			return client
 		}
 		const evidence = {
@@ -222,8 +221,8 @@ export async function freshInstall() {
 			nodeArchiveSha256: expected,
 			nodeExecutableSha256: sha(await fs.readFile(node)),
 			nodeDelivery: distribution ? 'pinned GitHub mirror; official executable hash verified; fresh private installation' : 'official HTTPS download; fresh private installation',
-			cli: '0.3.0',
-			mcp: '0.1.11',
+			cli: companionVersions.cli,
+			mcp: companionVersions.mcp,
 			cms: 'v3.3.2',
 			cmsSha256: sha(binaryBytes),
 			privateCandidateFeed: true,

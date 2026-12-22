@@ -30,6 +30,8 @@ on:
 permissions:
   contents: read
   actions: read
+env:
+  PRIMO_TEST_REGISTRY_PACKAGES: '1'
 concurrency:
   group: rc-platform-${{ github.ref }}
   cancel-in-progress: true
