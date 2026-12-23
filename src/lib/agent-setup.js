@@ -1,5 +1,5 @@
 // The CLI and MCP versions match the pinned npm dependencies in package.json.
-export const localDevelopmentRelease = Object.freeze({ cli: '0.3.1', mcp: '0.1.12', cms: 'v3.3.2' })
+export const localDevelopmentRelease = Object.freeze({ cli: '0.3.2', mcp: '0.1.13', cms: 'v3.3.2' })
 
 /** An argument-array contract: server addresses and folders are data, never shell snippets. */
 export function agentSetupPlan(serverUrl, mode = 'files') {
