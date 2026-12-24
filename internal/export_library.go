@@ -22,9 +22,12 @@ type ExportedLibraryGroup struct {
 func RegisterLibraryExportEndpoint(pb *pocketbase.PocketBase) error {
 	pb.OnServe().BindFunc(func(serveEvent *core.ServeEvent) error {
 		serveEvent.Router.GET("/api/primo/export-library", func(e *core.RequestEvent) error {
-			isLocal := IsLocalhost(e)
-			if e.Auth == nil && !isLocal {
-				return e.UnauthorizedError("Authentication required", nil)
+			if e.Auth == nil {
+				if !DevMode || !IsLocalhost(e) {
+					return e.UnauthorizedError("Authentication required", nil)
+				}
+			} else if !isSiteDeveloper(e.App, e.Auth, "") {
+				return e.ForbiddenError("A server developer is required to export the library", nil)
 			}
 
 			var zipData []byte
