@@ -133,3 +133,55 @@ func TestSiteLimitBatchRollbackAndUnlimited(t *testing.T) {
 		t.Fatalf("unlimited batch created %d sites: %v", count, err)
 	}
 }
+
+func TestCloneHostAtInsert(t *testing.T) {
+	t.Setenv("PRIMO_SITE_CAP", "5")
+	t.Setenv("PRIMO_BASE_DOMAIN", "")
+	app := newPushTestApp(t)
+	defer app.ResetBootstrapState()
+	if err := RegisterSiteLimit(app); err != nil {
+		t.Fatal(err)
+	}
+	if err := RegisterCloneSiteEndpoint(app); err != nil {
+		t.Fatal(err)
+	}
+	handler, token := pushTestHTTP(t, app)
+	source := createImportTestSite(t, app)
+	group := source.GetString("group")
+	// Observe the initial insert, before any post-commit update could mask
+	// a temporary host left behind by an interrupted request.
+	var inserted []string
+	app.OnRecordCreateExecute("sites").BindFunc(func(e *core.RecordEvent) error {
+		host := e.Record.GetString("host")
+		if host != "" && host == e.Record.Id {
+			host = "unassigned"
+		}
+		inserted = append(inserted, host)
+		return e.Next()
+	})
+	clone := func(name, host string) {
+		t.Helper()
+		body := fmt.Sprintf(`{"source_site_id":%q,"group_id":%q,"name":%q,"host":%q}`, source.Id, group, name, host)
+		pushHTTP(t, handler, publicationRequest("POST", "/api/primo/clone-site", token, body), 200)
+	}
+	clone("Local", "")
+	clone("Explicit", "explicit.example.test")
+	t.Setenv("PRIMO_BASE_DOMAIN", "example.test")
+	clone("Automatic", "")
+	snapshot := &Snapshot{Records: SnapshotRecords{Sites: []map[string]any{{"id": source.Id, "host": "source.example.test"}}}}
+	importSnapshot := func(tx core.App) error {
+		_, err := importSnapshotRecords(tx, snapshot, "Snapshot", "", group)
+		return err
+	}
+	snapshot.Records.Sites = append(snapshot.Records.Sites, map[string]any{"id": "extra"})
+	if err := app.RunInTransaction(importSnapshot); err == nil {
+		t.Fatal("multi-site snapshot must be rejected")
+	}
+	snapshot.Records.Sites = snapshot.Records.Sites[:1]
+	if err := app.RunInTransaction(importSnapshot); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(inserted, ","); got != "unassigned,explicit.example.test,automatic.example.test,unassigned" {
+		t.Fatalf("unexpected clone hosts at insert: %s", got)
+	}
+}

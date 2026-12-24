@@ -150,26 +150,9 @@ func RegisterCloneSiteEndpoint(pb *pocketbase.PocketBase) error {
 				return err
 			}
 
-			// Host is optional. When omitted:
-			//   - If a base domain is configured (PRIMO_BASE_DOMAIN), the site
-			//     is auto-assigned a live "<slug>.<base>" subdomain and is
-			//     publicly served immediately (the wildcard cert covers it).
-			//   - Otherwise the site is created "unassigned": its `host` is set
-			//     to its own id (the sites collection has a required, UNIQUE
-			//     `host`, so unassigned can't be empty), making it editor-only
-			//     until an operator assigns a real domain. Because the id isn't
-			//     known until after save, we use a temporary unique placeholder
-			//     and rewrite it to the id below.
-			// Callers that already own a domain (e.g. first-run setup) may still
-			// pass an explicit host, which is used verbatim.
-			unassigned := false
+			// Keep explicit domains and auto-assign a subdomain where configured.
 			if host == "" {
-				if sub := resolveNewSiteHost(pb, name); sub != "" {
-					host = sub
-				} else {
-					unassigned = true
-					host = "unassigned-" + generateId(15)
-				}
+				host = resolveNewSiteHost(pb, name)
 			}
 
 			var newSite *core.Record
@@ -187,21 +170,6 @@ func RegisterCloneSiteEndpoint(pb *pocketbase.PocketBase) error {
 
 			if err != nil {
 				return e.BadRequestError("Clone failed: "+err.Error(), err)
-			}
-
-			// Reconcile the placeholder to the canonical unassigned sentinel
-			// (host == id) now that PocketBase has assigned the real id.
-			if unassigned {
-				newSite.Set("host", newSite.Id)
-				if err := pb.Save(newSite); err != nil {
-					// The placeholder host isn't the host==id sentinel, so leaving
-					// the record behind would strand a site that's neither assigned
-					// nor recognized as unassigned. Roll it back so the caller can retry.
-					if delErr := pb.Delete(newSite); delErr != nil {
-						e.App.Logger().Error("failed to roll back unassigned site", "site", newSite.Id, "error", delErr)
-					}
-					return e.InternalServerError("Failed to finalize unassigned site", err)
-				}
 			}
 
 			return e.JSON(200, map[string]any{
@@ -353,9 +321,21 @@ func parseSnapshot(data []byte) (*Snapshot, error) {
 	}, nil
 }
 
+// Set the final host before insertion so an interruption cannot leave a
+// placeholder consuming a plan slot. An unassigned site's host is its own ID.
+func setCloneDestination(site *core.Record, name, host, groupId string) {
+	if host == "" {
+		site.Id = core.GenerateDefaultRandomId()
+		host = site.Id
+	}
+	site.Set("name", name)
+	site.Set("host", host)
+	site.Set("group", groupId)
+	site.Set("preview", nil)
+}
+
 func importSnapshotRecords(app core.App, snapshot *Snapshot, name, host, groupId string) (*core.Record, error) {
 	// ID maps for remapping foreign keys
-	siteMap := make(IDMap)
 	uploadMap := make(IDMap)
 	siteFieldMap := make(IDMap)
 	siteSymbolMap := make(IDMap)
@@ -371,23 +351,14 @@ func importSnapshotRecords(app core.App, snapshot *Snapshot, name, host, groupId
 	if err != nil {
 		return nil, err
 	}
-	var newSite *core.Record
-
-	for _, siteData := range snapshot.Records.Sites {
-		newSite = core.NewRecord(sitesColl)
-		copyRecordFields(newSite, siteData, sitesColl)
-		newSite.Set("name", name)
-		newSite.Set("host", host)
-		newSite.Set("group", groupId)
-		newSite.Set("preview", nil)
-		if err := app.Save(newSite); err != nil {
-			return nil, err
-		}
-		siteMap[getString(siteData, "id")] = newSite.Id
+	if len(snapshot.Records.Sites) != 1 {
+		return nil, errors.New("snapshot must contain exactly one site")
 	}
-
-	if newSite == nil {
-		return nil, errors.New("no site in snapshot")
+	newSite := core.NewRecord(sitesColl)
+	copyRecordFields(newSite, snapshot.Records.Sites[0], sitesColl)
+	setCloneDestination(newSite, name, host, groupId)
+	if err := app.Save(newSite); err != nil {
+		return nil, err
 	}
 
 	// 2. Create site_uploads with files
@@ -779,10 +750,7 @@ func cloneSiteRecords(txApp core.App, pb *pocketbase.PocketBase, sourceSite *cor
 	}
 	newSite := core.NewRecord(sitesColl)
 	copyRecordFieldsFromRecord(newSite, sourceSite, sitesColl)
-	newSite.Set("name", name)
-	newSite.Set("host", host)
-	newSite.Set("group", groupId)
-	newSite.Set("preview", nil)
+	setCloneDestination(newSite, name, host, groupId)
 	if err := txApp.Save(newSite); err != nil {
 		return nil, err
 	}
