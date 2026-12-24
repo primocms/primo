@@ -156,7 +156,7 @@ func handleBootstrap(pb *pocketbase.PocketBase, e *core.RequestEvent) error {
 		site.Set("group", groupId)
 
 		if err := app.Save(site); err != nil {
-			return e.InternalServerError("Failed to create site", err)
+			return siteCreateError(e, err)
 		}
 
 		// Re-bootstrap by host may match a record with a different ID, and
