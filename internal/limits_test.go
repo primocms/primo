@@ -116,9 +116,10 @@ func TestSiteLimitBatchRollbackAndUnlimited(t *testing.T) {
 			{"method":"POST","url":"/api/collections/sites/records","body":{"name":"Second","host":"second.example.test","group":%q}}
 		]}`, group, group))
 	}
-	// No stored cap. Both writes share the batch transaction, so the second
-	// must count the first and a denial must roll the entire batch back.
+	// A stored zero still defers to the environment limit.
+	permissionRecord(t, app, "config_values", map[string]any{"key": "site_cap", "value": "0"})
 	t.Setenv("PRIMO_SITE_CAP", "1")
+	// The second write must count the first and roll the batch back at the limit.
 	res := pushHTTP(t, handler, batch(), 400)
 	if !strings.Contains(res.Body.String(), "Site limit reached") {
 		t.Fatal(res.Body.String())

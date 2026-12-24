@@ -13,11 +13,9 @@ import (
 	"github.com/pocketbase/pocketbase/tools/router"
 )
 
-// Plan limits for a managed (hosted) instance. Caps are read from the
-// config_values collection first (so they can be provisioned/changed per
-// instance at runtime), falling back to the PRIMO_SITE_CAP / PRIMO_EDITOR_CAP
-// env vars. A cap of 0 (or unset/unparseable) means unlimited — self-hosters
-// and anyone who hasn't provisioned a cap are never restricted.
+// getCap uses a positive config_values limit first. A missing, zero, negative,
+// or invalid stored value falls back to PRIMO_SITE_CAP or PRIMO_EDITOR_CAP.
+// If neither source provides a positive limit, the plan is unlimited.
 func getCap(app core.App, configKey, envVar string) int {
 	limit, _ := readCap(app, configKey, envVar)
 	return limit
