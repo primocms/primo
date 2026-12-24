@@ -429,7 +429,7 @@ func handleImport(pb *pocketbase.PocketBase, e *core.RequestEvent, previewOnly b
 			site.Set("group", groupId)
 
 			if saveErr := app.Save(site); saveErr != nil {
-				return e.InternalServerError("Failed to create site", saveErr)
+				return siteCreateError(e, saveErr)
 			}
 			siteCreated = true
 		}

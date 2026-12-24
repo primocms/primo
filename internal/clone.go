@@ -144,6 +144,12 @@ func RegisterCloneSiteEndpoint(pb *pocketbase.PocketBase) error {
 				return e.ForbiddenError("A server developer is required to create sites", nil)
 			}
 
+			// Avoid fetching a remote snapshot when the plan is already full.
+			// The create hook checks again inside the write transaction.
+			if err := checkSiteLimit(e.App); err != nil {
+				return err
+			}
+
 			// Host is optional. When omitted:
 			//   - If a base domain is configured (PRIMO_BASE_DOMAIN), the site
 			//     is auto-assigned a live "<slug>.<base>" subdomain and is

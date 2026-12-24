@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"database/sql"
+	"errors"
 	"os"
 	"strconv"
 
@@ -8,6 +10,7 @@ import (
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
+	"github.com/pocketbase/pocketbase/tools/router"
 )
 
 // Plan limits for a managed (hosted) instance. Caps are read from the
@@ -15,62 +18,69 @@ import (
 // instance at runtime), falling back to the PRIMO_SITE_CAP / PRIMO_EDITOR_CAP
 // env vars. A cap of 0 (or unset/unparseable) means unlimited — self-hosters
 // and anyone who hasn't provisioned a cap are never restricted.
-//
-// Enforcement lives on the record-create *request* hooks so it covers every
-// user-initiated path (dashboard direct collection writes, `primo push` /
-// import, clone) in one place, while leaving server-side provisioning — the
-// bootstrap/settings migration that seeds the first user, and internal clones
-// run outside an API request — unaffected, since those don't go through the
-// request hook.
-//
-// The count-then-create in each hook is not atomic (TOCTOU): two truly
-// simultaneous creates can both pass the count and exceed the cap by one. We
-// accept this deliberately — these are rare, manual, single-operator actions
-// (create site / invite editor), the cap is a soft business limit rather than a
-// security boundary, and the worst case is off-by-one. A mutex across the hook
-// would serialize every create for a race that effectively can't occur at this
-// scale; if strict enforcement is ever needed, reconcile in an
-// OnRecordAfterCreate* hook instead.
-
-// getCap reads an integer cap by config_values key, falling back to an env var.
-// Returns 0 when unset/invalid, which callers treat as "unlimited".
-func getCap(pb *pocketbase.PocketBase, configKey, envVar string) int {
-	if collection, err := pb.FindCollectionByNameOrId("config_values"); err == nil {
-		if record, err := pb.FindFirstRecordByData(collection.Id, "key", configKey); err == nil {
-			if n, err := strconv.Atoi(record.GetString("value")); err == nil && n > 0 {
-				return n
-			}
-		}
-	}
-
-	if n, err := strconv.Atoi(os.Getenv(envVar)); err == nil && n > 0 {
-		return n
-	}
-
-	return 0
+func getCap(app core.App, configKey, envVar string) int {
+	limit, _ := readCap(app, configKey, envVar)
+	return limit
 }
 
-// RegisterSiteLimit rejects site creation once the instance is at its plan's
-// site cap. This is the high-value guard: a created site holds real content and
-// possibly a live domain, so an over-cap site is effectively impossible to claw
-// back — unlike an over-cap editor, which is a one-click removal.
+// Preserve the environment fallback for display and editor limits. Site creation
+// must distinguish an absent setting from a failed lookup of a stored limit.
+func readCap(app core.App, configKey, envVar string) (int, error) {
+	record, err := app.FindFirstRecordByData("config_values", "key", configKey)
+	if err == nil {
+		if n, err := strconv.Atoi(record.GetString("value")); err == nil && n > 0 {
+			return n, nil
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+
+	if n, parseErr := strconv.Atoi(os.Getenv(envVar)); parseErr == nil && n > 0 {
+		return n, err
+	}
+	return 0, err
+}
+
+func checkSiteLimit(app core.App) error {
+	limit, err := readCap(app, "site_cap", "PRIMO_SITE_CAP")
+	if err != nil || limit == 0 {
+		return err
+	}
+	count, err := app.CountRecords("sites")
+	if err != nil {
+		return err
+	}
+	if count >= int64(limit) {
+		return apis.NewBadRequestError("Site limit reached for your plan. Upgrade to add more sites.", nil)
+	}
+	return nil
+}
+
+// RegisterSiteLimit covers both collection requests and internal saves from
+// clones, imports and bootstrap. Serialize the count and insert on the same
+// write transaction, reusing the caller's transaction when one already exists.
 func RegisterSiteLimit(pb *pocketbase.PocketBase) error {
-	pb.OnRecordCreateRequest("sites").BindFunc(func(e *core.RecordRequestEvent) error {
-		cap := getCap(pb, "site_cap", "PRIMO_SITE_CAP")
-		if cap > 0 {
-			count, err := pb.CountRecords("sites")
-			if err != nil {
+	pb.OnRecordCreateExecute("sites").BindFunc(func(e *core.RecordEvent) error {
+		return e.App.RunInTransaction(func(tx core.App) error {
+			if err := checkSiteLimit(tx); err != nil {
 				return err
 			}
-			if count >= int64(cap) {
-				return apis.NewBadRequestError(
-					"Site limit reached for your plan. Upgrade to add more sites.", nil)
-			}
-		}
-		return e.Next()
+			previous := e.App
+			e.App = tx
+			defer func() { e.App = previous }()
+			return e.Next()
+		})
 	})
-
 	return nil
+}
+
+// Keep the plan error visible to CLI callers without exposing database errors.
+func siteCreateError(e *core.RequestEvent, err error) error {
+	var apiErr *router.ApiError
+	if errors.As(err, &apiErr) {
+		return apiErr
+	}
+	return e.InternalServerError("Failed to create site", err)
 }
 
 // RegisterEditorLimit rejects adding another editor to a site once that site is
